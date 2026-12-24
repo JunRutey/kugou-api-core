@@ -63,7 +63,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     println!("kugou-api-core listening on http://127.0.0.1:{actual_port}");
-    println!("默认概念版(lite)身份 appid=3116/clientver=11440；账号 cookie 随请求传入。Ctrl+C 退出。");
+    println!("默认概念版(lite)身份 appid=3116/clientver=11440；标准版选择：?identity=standard / X-Kugou-Platform: standard / cookie KUGOU_API_PLATFORM=standard；账号 cookie 随请求传入。Ctrl+C 退出。");
 
     loop {
         thread::sleep(Duration::from_secs(30));

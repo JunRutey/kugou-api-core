@@ -6,15 +6,13 @@
 //! 明文 `{clienttime, token}` 用 RSA 无填充加密为 `p` 字段。
 //! KG-TID 为场景标识：473 黑名单管理（默认）、474 猜你喜欢、18 每日推荐、30 主题歌单。
 //!
-//! ⚠️ 身份必须留在概念版（默认 lite 签名 appid=3116/clientver=11440 + lite 盐 +
-//! lite RSA 公钥）：本 App 的登录 token 全部由概念版身份签发，上游按 token 的
-//! 签发身份校验 appid——换标准版 1005 一律回 error_code=20018（登录已过期），
-//! 与 user.rs::handle_purchased_songs 的既有教训一致。JS KuGouMusicApi 参考实现
-//! 是标准版服务端（appid 1005），其「标准公钥/标准盐」不可照搬。
+//! 身份由 `ctx.identity` 决定：lite 用 lite 盐/RSA 公钥，standard 用标准盐/RSA
+//! 公钥与 appid=1005；token 必须与身份匹配（跨身份会 20018）。
 //! 大上行请求走小-MSS 传输（mss_clamp），规避 PMTU 黑洞网络下的挂死。
 
 use crate::cache::now_epoch_secs;
 use crate::crypto::crypto_rsa_encrypt;
+use crate::identity::Platform;
 use crate::modules::{c_str, param_or_cookie_num, q_cookie, q_num, q_str, Ctx};
 use crate::request::{ModuleResponse, RequestOptions};
 use crate::util::json_stringify;
@@ -45,10 +43,10 @@ fn token_of(q: &Value) -> String {
 /// `p` 字段：cryptoRSAEncrypt(JSON.stringify({ clienttime, token }))，
 /// 明文固定这两个字段（多传上游不认）。公钥必须用概念版（lite）公钥
 /// ——与 token 的签发身份一致（见模块注释，20018 教训）。
-fn encrypted_p(token: &str, clienttime: i64) -> String {
+fn encrypted_p(token: &str, clienttime: i64, identity: Platform) -> String {
     crypto_rsa_encrypt(
         &json_stringify(&json!({ "clienttime": clienttime, "token": token })),
-        None,
+        Some(identity.rsa_public_key()),
     )
 }
 
@@ -119,7 +117,7 @@ pub fn handle_edit(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleRespons
         "label": label,
         "items": build_items(q, label, clienttime),
         "action": action,
-        "p": encrypted_p(&token, clienttime),
+        "p": encrypted_p(&token, clienttime, ctx.identity),
     });
     let opts = RequestOptions::new("/v1/edit_list_items")
         .post("/v1/edit_list_items")
@@ -165,7 +163,7 @@ pub fn handle_list(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleRespons
         "userid": userid,
         "source": q_num(q, "source", source_for(label)),
         "label": label,
-        "p": encrypted_p(&token, clienttime),
+        "p": encrypted_p(&token, clienttime, ctx.identity),
         "page": page,
         "pagesize": pagesize.min(500),
     });

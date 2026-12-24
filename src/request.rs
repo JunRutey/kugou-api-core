@@ -1,6 +1,7 @@
 use crate::cache::now_epoch_secs;
 use crate::crypto::base64_encode;
 use crate::helper;
+use crate::identity::Platform;
 use crate::simulate::generate_simulate;
 use crate::util::{encode_uri_component, js_string, parse_cookie_string, to_number};
 use serde_json::{json, Map, Value};
@@ -9,6 +10,10 @@ use std::io::Read;
 use std::time::Duration;
 
 pub const DEFAULT_UA: &str = "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi";
+/// 标准版默认 UA：UA 内嵌版本号必须与请求 query 的 clientver（20489）一致。
+/// 上游参考仓库仍写死旧版 11083，这里按标准版 profile 生成，避免“版本不一致”
+/// 这种廉价机器人特征；真实标准版 20.x 的模块 tag 以抓包为准，后续可覆盖。
+pub const DEFAULT_UA_STANDARD: &str = "Android15-1070-20489-46-0-DiscoveryDRADProtocol-wifi";
 pub const DEFAULT_BASE_URL: &str = "https://gateway.kugou.com";
 
 /// Body sent upstream (equivalent of axios `data`).
@@ -141,6 +146,11 @@ pub struct RequestOptions {
     pub response_type: Option<String>,
     /// 使用标准版(非概念版)签名盐。刷刷(brush) feed 接口 appid=1005 需要标准盐。
     pub standard_signature: bool,
+    /// 账号身份（lite/standard）。None 时继承 `Ctx.identity`，最终缺省为 lite。
+    /// 与 `standard_signature` 的区别：后者是历史兼容开关（固定 appid=1005 /
+    /// clientver=20789，供少数只认标准版的辅助端点使用）；本字段是完整账号
+    /// 身份，标准版默认 clientver=20489 并同时切换签名盐/signKey/RSA。
+    pub identity: Option<Platform>,
     /// 小-MSS 传输开关：Some(字节数) 时本次请求走 mss_http 自管 TCP+TLS
     /// （钳制出站段大小 + 头/体分 record + fresh 连接 + 确定性超时），
     /// 用于黑名单等大上行端点在 PMTU 黑洞网络下的挂死规避。见 mss_http 模块注释。
@@ -169,6 +179,7 @@ impl RequestOptions {
             real_ip: String::new(),
             response_type: None,
             standard_signature: false,
+            identity: None,
             timeout_secs: None,
             mss_clamp: None,
         }
@@ -243,6 +254,11 @@ impl RequestOptions {
 
     pub fn standard_signature(mut self, v: bool) -> Self {
         self.standard_signature = v;
+        self
+    }
+
+    pub fn identity(mut self, v: Platform) -> Self {
+        self.identity = Some(v);
         self
     }
 
@@ -539,6 +555,7 @@ fn mss_transport_send(
 /// createRequest(options) equivalent. Returns Ok(answer) on success or a
 /// rejected answer (status 502) replicating the JS promise rejection.
 pub fn create_request(opts: &RequestOptions) -> Result<ModuleResponse, ModuleResponse> {
+    let identity = opts.identity.unwrap_or(Platform::Lite);
     let dfid = cookie_val(&opts.cookie, "dfid", "-");
     let mid = match opts.cookie.get("KUGOU_API_MID") {
         Some(v) => js_string(Some(v)),
@@ -584,17 +601,16 @@ pub fn create_request(opts: &RequestOptions) -> Result<ModuleResponse, ModuleRes
         params_map.insert("dfid".to_string(), json!(dfid));
         params_map.insert("mid".to_string(), json!(mid));
         params_map.insert("uuid".to_string(), json!("-"));
-        // 标准盐(standard_signature)必须配 appid=1005/clientver=20789：
-        // 概念版 3116/11440 会让上游把长音频章节的 fail_process 归 0，
-        // 导致详情页付费章节过滤失效（免费章节 0、付费章节 32 全部被当免费）。
-        params_map.insert(
-            "appid".to_string(),
-            json!(if opts.standard_signature { 1005 } else { 3116 }),
-        );
-        params_map.insert(
-            "clientver".to_string(),
-            json!(if opts.standard_signature { 20789 } else { 11440 }),
-        );
+        // 历史兼容：standard_signature 是“固定标准版辅助端点”开关，必须配
+        // appid=1005/clientver=20789（长音频等端点对版本有单独要求）。
+        // 新账号身份走 identity：standard=1005/20489，lite=3116/11440。
+        let (appid_num, clientver_num) = if opts.standard_signature {
+            (1005, 20789)
+        } else {
+            (identity.appid_num(), identity.clientver_num())
+        };
+        params_map.insert("appid".to_string(), json!(appid_num));
+        params_map.insert("clientver".to_string(), json!(clientver_num));
         params_map.insert("clienttime".to_string(), json!(clienttime));
         if !token.is_empty() {
             params_map.insert("token".to_string(), json!(token));
@@ -621,7 +637,7 @@ pub fn create_request(opts: &RequestOptions) -> Result<ModuleResponse, ModuleRes
         let p_mid = js_string(params.get("mid"));
         let p_uid = js_string(params.get("userid"));
         let p_appid = js_string(params.get("appid"));
-        let key = helper::sign_key(&hash, &p_mid, &p_uid, &p_appid);
+        let key = helper::sign_key_for(identity, &hash, &p_mid, &p_uid, &p_appid);
         params
             .as_object_mut()
             .unwrap()
@@ -647,7 +663,7 @@ pub fn create_request(opts: &RequestOptions) -> Result<ModuleResponse, ModuleRes
                 if opts.standard_signature {
                     helper::signature_android_params_standard(&params, &sig_data, is_buffer)
                 } else {
-                    helper::signature_android_params(&params, &sig_data, is_buffer)
+                    helper::signature_android_params_for(identity, &params, &sig_data, is_buffer)
                 }
             }
         };
@@ -659,7 +675,12 @@ pub fn create_request(opts: &RequestOptions) -> Result<ModuleResponse, ModuleRes
 
     // final upstream headers
     let mut final_headers: HashMap<String, String> = HashMap::new();
-    final_headers.insert("User-Agent".to_string(), DEFAULT_UA.to_string());
+    let default_ua = if identity == Platform::Standard {
+        DEFAULT_UA_STANDARD
+    } else {
+        DEFAULT_UA
+    };
+    final_headers.insert("User-Agent".to_string(), default_ua.to_string());
     for (k, v) in &opts.headers {
         insert_ci(&mut final_headers, k, v);
     }
@@ -1086,5 +1107,127 @@ mod response_body_tests {
         task.join().unwrap();
 
         assert_eq!(error.status, 502);
+    }
+}
+
+#[cfg(test)]
+mod identity_request_tests {
+    use super::{create_request, RequestOptions};
+    use crate::identity::Platform;
+    use serde_json::json;
+
+    fn capture_one_request() -> (String, std::thread::JoinHandle<String>) {
+        let server = tiny_http::Server::http(("127.0.0.1", 0)).unwrap();
+        let address = server.server_addr().to_ip().unwrap();
+        let task = std::thread::spawn(move || {
+            let request = server.recv().expect("request should reach local fixture");
+            let url = request.url().to_string();
+            request
+                .respond(tiny_http::Response::from_data(br#"{"status":1,"data":{}}"#.to_vec()))
+                .expect("fixture response should be sent");
+            url
+        });
+        (format!("http://{address}"), task)
+    }
+
+    fn query_pairs(url: &str) -> std::collections::HashMap<String, String> {
+        url.split_once('?')
+            .map(|(_, q)| {
+                q.split('&')
+                    .filter_map(|pair| pair.split_once('='))
+                    .map(|(k, v)| (k.to_string(), crate::util::percent_decode_preserve_plus(v)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn standard_identity_injects_standard_appid_clientver_and_signature() {
+        let (base, task) = capture_one_request();
+        let opts = RequestOptions::new("/probe")
+            .base_url(&base)
+            .get("/probe")
+            .encrypt_type("android")
+            .identity(Platform::Standard);
+        let res = create_request(&opts).expect("fixture returns success");
+        assert_eq!(res.status, 200);
+        let url = task.join().unwrap();
+        let pairs = query_pairs(&url);
+        assert_eq!(pairs.get("appid").map(String::as_str), Some("1005"));
+        assert_eq!(pairs.get("clientver").map(String::as_str), Some("20489"));
+        let signature = pairs.get("signature").expect("signature present");
+        let mut unsigned = pairs.clone();
+        unsigned.remove("signature");
+        let params = serde_json::Value::Object(
+            unsigned
+                .into_iter()
+                .map(|(k, v)| (k, json!(v)))
+                .collect(),
+        );
+        let expected =
+            crate::helper::signature_android_params_for(Platform::Standard, &params, &[], false);
+        assert_eq!(signature, &expected);
+        assert_ne!(
+            signature,
+            &crate::helper::signature_android_params(&params, &[], false),
+            "标准版签名不能等于概念版盐签名"
+        );
+    }
+
+    #[test]
+    fn standard_identity_sign_key_uses_standard_salt_and_zero_uid() {
+        let (base, task) = capture_one_request();
+        let opts = RequestOptions::new("/probe")
+            .base_url(&base)
+            .get("/probe")
+            .params(json!({ "hash": "abc" }))
+            .encrypt_type("android")
+            .encrypt_key(true)
+            .identity(Platform::Standard);
+        create_request(&opts).expect("fixture returns success");
+        let url = task.join().unwrap();
+        let pairs = query_pairs(&url);
+        // mid 缺省 '-'，userid 缺失按 0，appid=1005，盐为标准 signKey 盐。
+        let expected = crate::helper::sign_key_for(Platform::Standard, "abc", "-", "0", "1005");
+        assert_eq!(pairs.get("key").map(String::as_str), Some(expected.as_str()));
+        assert_ne!(
+            expected,
+            crate::helper::sign_key("abc", "-", "0", "1005"),
+            "标准版 signKey 不能复用概念版盐"
+        );
+    }
+
+    #[test]
+    fn lite_identity_keeps_legacy_defaults() {
+        let (base, task) = capture_one_request();
+        let opts = RequestOptions::new("/probe")
+            .base_url(&base)
+            .get("/probe")
+            .encrypt_type("android")
+            .identity(Platform::Lite);
+        create_request(&opts).expect("fixture returns success");
+        let url = task.join().unwrap();
+        let pairs = query_pairs(&url);
+        assert_eq!(pairs.get("appid").map(String::as_str), Some("3116"));
+        assert_eq!(pairs.get("clientver").map(String::as_str), Some("11440"));
+    }
+
+    #[test]
+    fn ctx_send_inherits_identity() {
+        let (base, task) = capture_one_request();
+        let ctx = crate::modules::Ctx {
+            ip: String::new(),
+            body_bytes: None,
+            identity: Platform::Standard,
+        };
+        let opts = RequestOptions::new("/probe")
+            .base_url(&base)
+            .get("/probe")
+            .encrypt_type("android");
+        ctx.send(&opts).expect("fixture returns success");
+        let url = task.join().unwrap();
+        let pairs = query_pairs(&url);
+        assert_eq!(pairs.get("appid").map(String::as_str), Some("1005"));
+        assert_eq!(pairs.get("clientver").map(String::as_str), Some("20489"));
     }
 }

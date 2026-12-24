@@ -24,6 +24,7 @@ pub mod dycover;
 pub mod fm;
 pub mod get_model;
 pub mod home;
+pub mod identity_api;
 pub mod images;
 pub mod import_playlist;
 pub mod ip;
@@ -65,12 +66,17 @@ pub struct Ctx {
     pub ip: String,
     /// 原始二进制请求体（octet-stream，如 /audio/match 的 PCM 数据）。
     pub body_bytes: Option<std::sync::Arc<[u8]>>,
+    /// 本次请求选择的账号身份（lite/standard），由服务端解析选择接口后注入。
+    pub identity: crate::identity::Platform,
 }
 
 impl Ctx {
     pub fn send(&self, opts: &RequestOptions) -> Result<ModuleResponse, ModuleResponse> {
         let mut o = opts.clone();
         o.ip = self.ip.clone();
+        if o.identity.is_none() {
+            o.identity = Some(self.identity);
+        }
         crate::request::create_request(&o)
     }
 
@@ -84,6 +90,7 @@ pub type ModuleFn = fn(&Value, &Ctx) -> Result<ModuleResponse, ModuleResponse>;
 
 /// 注册已实现模块。顺序保持「更具体的路由在前」，与 bundled_entry.js 的 reverse 排序一致。
 pub fn register(routes: &mut Vec<(&'static str, ModuleFn)>) {
+    routes.push(("/identity", identity_api::handle));
     // QQ 扫码登录：同样必须在 /login 之前注册（前缀匹配，/login 会吞掉子路径）。
     routes.push(("/login/qr/create", login::handle_qr_create));
     routes.push(("/login/qr/check", login::handle_qr_check));

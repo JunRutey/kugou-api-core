@@ -3,12 +3,13 @@
 //! 对应 JS module/user*.js
 
 use crate::cache::now_epoch_secs;
-use crate::config::{APP_ID, CLIENT_VER, CLIENT_VER_NUM};
+use crate::config::{APP_ID, CLIENT_VER};
 use crate::crypto::{
     base64_decode, crypto_md5_str, crypto_rsa_encrypt, md5_hex, playlist_aes_decrypt,
-    playlist_aes_encrypt, rsa_encrypt2,
+    playlist_aes_encrypt, rsa_encrypt2, rsa_encrypt2_with_key,
 };
-use crate::helper::{sign_cloud_key, sign_params_key};
+use crate::helper::{sign_cloud_key, sign_params_key, sign_params_key_for};
+use crate::identity::Platform;
 use crate::modules::{
     c_str, cookie_or_param_num, cookie_or_param_str, forward, param_or_cookie_str, q_cookie,
     q_num, q_raw_or, q_str, Ctx,
@@ -25,8 +26,8 @@ fn now_secs() -> i64 {
 }
 
 /// JS `cryptoRSAEncrypt({...}).toUpperCase()`。
-fn rsa_pk_upper(obj: &Value) -> String {
-    crypto_rsa_encrypt(&json_stringify(obj), None).to_uppercase()
+fn rsa_pk_upper(obj: &Value, identity: Platform) -> String {
+    crypto_rsa_encrypt(&json_stringify(obj), Some(identity.rsa_public_key())).to_uppercase()
 }
 
 /// user_cloud.js → /user/cloud（云盘歌曲列表，playlistAES + arraybuffer）。
@@ -47,7 +48,7 @@ pub fn handle_cloud(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleRespon
         "getkmr": 1,
     });
     let (key, aes_str) = playlist_aes_encrypt(&json_stringify(&dm));
-    let p = rsa_encrypt2(&json_stringify(&json!({ "aes": key, "uid": userid, "token": token })))
+    let p = rsa_encrypt2_with_key(ctx.identity.rsa_public_key(), &json_stringify(&json!({ "aes": key, "uid": userid, "token": token })))
         .to_uppercase();
 
     let mut pm: Map<String, Value> = Map::new();
@@ -57,10 +58,10 @@ pub fn handle_cloud(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleRespon
     }
     pm.insert(
         "key".to_string(),
-        json!(sign_params_key(&clienttime.to_string(), APP_ID, "")),
+        json!(sign_params_key_for(ctx.identity, &clienttime.to_string(), "", "")),
     );
-    pm.insert("clientver".to_string(), json!(CLIENT_VER));
-    pm.insert("appid".to_string(), json!(APP_ID));
+    pm.insert("clientver".to_string(), json!(ctx.identity.clientver()));
+    pm.insert("appid".to_string(), json!(ctx.identity.appid()));
     pm.insert("p".to_string(), json!(p));
 
     let opts = RequestOptions::new("/v1/get_list")
@@ -832,7 +833,7 @@ pub fn handle_cloud_del(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleRe
     };
 
     let (key, aes_str) = playlist_aes_encrypt(&json_stringify(&dm));
-    let p = rsa_encrypt2(&json_stringify(&json!({ "aes": key, "uid": userid, "token": token })))
+    let p = rsa_encrypt2_with_key(ctx.identity.rsa_public_key(), &json_stringify(&json!({ "aes": key, "uid": userid, "token": token })))
         .to_uppercase();
 
     let mut pm: Map<String, Value> = Map::new();
@@ -842,10 +843,10 @@ pub fn handle_cloud_del(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleRe
     }
     pm.insert(
         "key".to_string(),
-        json!(sign_params_key(&clienttime.to_string(), APP_ID, "")),
+        json!(sign_params_key_for(ctx.identity, &clienttime.to_string(), "", "")),
     );
-    pm.insert("clientver".to_string(), json!(CLIENT_VER));
-    pm.insert("appid".to_string(), json!(APP_ID));
+    pm.insert("clientver".to_string(), json!(ctx.identity.clientver()));
+    pm.insert("appid".to_string(), json!(ctx.identity.appid()));
     pm.insert("p".to_string(), json!(p));
 
     let opts = RequestOptions::new("/v1/del_files")
@@ -887,7 +888,7 @@ pub fn handle_detail(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleRespo
         .parse::<i64>()
         .unwrap_or(0);
     let clienttime = now_secs();
-    let pk = rsa_pk_upper(&json!({ "token": token, "clienttime": clienttime }));
+    let pk = rsa_pk_upper(&json!({ "token": token, "clienttime": clienttime }), ctx.identity);
     let dm = json!({
         "visit_time": clienttime,
         "usertype": 1,
@@ -977,15 +978,15 @@ fn user_update_core(
         .unwrap_or(0);
     let mid = c_str(q, "KUGOU_API_MID");
     let clienttime = now_secs();
-    let key = sign_params_key(&clienttime.to_string(), APP_ID, "");
-    let p = rsa_pk_upper(&json!({ "clienttime": clienttime, "token": token }));
+    let key = sign_params_key_for(ctx.identity, &clienttime.to_string(), "", "");
+    let p = rsa_pk_upper(&json!({ "clienttime": clienttime, "token": token }), ctx.identity);
 
     // JS config.json 的 appid/clientver 是数字，JSON.stringify 后不带引号
-    let appid_num: i64 = APP_ID.parse().unwrap_or(3116);
+    let appid_num: i64 = ctx.identity.appid_num();
     let dm = json!({
         "clienttime": clienttime,
         "appid": appid_num,
-        "clientver": CLIENT_VER_NUM,
+        "clientver": ctx.identity.clientver_num(),
         "mid": mid,
         "uuid": "-",
         "userid": userid,
@@ -1227,7 +1228,7 @@ pub fn handle_follow(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleRespo
         "userid": userid,
         "type": 0,
         "id_type": 0,
-        "p": rsa_pk_upper(&json!({ "clienttime": clienttime, "token": token })),
+        "p": rsa_pk_upper(&json!({ "clienttime": clienttime, "token": token }), ctx.identity),
     });
     apply_follow_pagination(q, &mut dm);
     forward(
@@ -1289,7 +1290,7 @@ pub fn handle_listen(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleRespo
     let token = param_or_cookie_str(q, "token", "");
     let userid = param_or_cookie_str(q, "userid", "0");
     let clienttime = now_secs();
-    let p = rsa_pk_upper(&json!({ "clienttime": clienttime, "token": token }));
+    let p = rsa_pk_upper(&json!({ "clienttime": clienttime, "token": token }), ctx.identity);
     let dm = json!({
         "t_userid": userid,
         "userid": userid,
@@ -1397,18 +1398,21 @@ pub fn handle_grade_info(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleR
         let m_type = q_num(q, "m_type", 0);
         // md5 = MD5(d_sec + diff_sec + y_type + m_type)
         let md5 = crypto_md5_str(&format!("{}{}{}{}", d_sec, diff_sec, y_type, m_type));
-        crypto_rsa_encrypt(&json_stringify(&json!({ "token": token, "md5": md5 })), None)
+        crypto_rsa_encrypt(
+            &json_stringify(&json!({ "token": token, "md5": md5 })),
+            Some(ctx.identity.rsa_public_key()),
+        )
             .to_uppercase()
     } else {
         crypto_rsa_encrypt(
             &json_stringify(&json!({ "clienttime": clienttime, "userid": userid })),
-            None,
+            Some(ctx.identity.rsa_public_key()),
         )
         .to_uppercase()
     };
 
     // 请求校验 key：MD5(appid + appkey + clientver + clienttime)
-    let key = sign_params_key(&clienttime.to_string(), APP_ID, CLIENT_VER);
+    let key = sign_params_key_for(ctx.identity, &clienttime.to_string(), "", "");
 
     // dataMap：按 JS 插入顺序（serde_json preserve_order），appid/clientver 为字符串，
     // clienttime/userid/type 与上报数值为数字。
@@ -1424,8 +1428,8 @@ pub fn handle_grade_info(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleR
         dm.insert("m_type".to_string(), json!(q_num(q, "m_type", 0)));
     }
     dm.insert("p".to_string(), json!(p));
-    dm.insert("appid".to_string(), json!(APP_ID));
-    dm.insert("clientver".to_string(), json!(CLIENT_VER));
+    dm.insert("appid".to_string(), json!(ctx.identity.appid()));
+    dm.insert("clientver".to_string(), json!(ctx.identity.clientver()));
     dm.insert("clienttime".to_string(), json!(clienttime));
     dm.insert("key".to_string(), json!(key));
 
@@ -1442,7 +1446,13 @@ pub fn handle_grade_info(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleR
         .string_body(body_str.clone())
         .cookie(q_cookie(q))
         .header("Content-Type", "text/plain; charset=ISO-8859-1")
-        .header("User-Agent", "Android15-1070-11440-201-0-get_user_grade_info-wifi")
+        .header(
+            "User-Agent",
+            &format!(
+                "Android15-1070-{}-201-0-get_user_grade_info-wifi",
+                ctx.identity.clientver()
+            ),
+        )
         .header("KG-THash", &thash)
         .header("KG-Rec", "1")
         .header("KG-RC", "1")
@@ -1476,12 +1486,12 @@ pub fn handle_purchased_songs(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, Mo
     // GetGoodsParam.appid of type int`（真机实测）。身份必须留在概念版：
     // 换成标准版 1005 上游回 error_code=20018（登录已过期），概念版 token 不认标准版 appid。
     let dm = json!({
-        "appid": appid_num(),
+        "appid": ctx.identity.appid_num(),
         "userid": userid,
         "token": token,
         "page": q_num(q, "page", 1),
         "pagesize": q_num(q, "pagesize", 50),
-        "clientver": CLIENT_VER.to_string(),
+        "clientver": ctx.identity.clientver(),
         "deleted": 0,
         "need_audio_info": 1,
         "area_code": "1",
@@ -1498,23 +1508,18 @@ pub fn handle_purchased_albums(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, M
     let token = cookie_or_param_str(q, "token", "");
     // 同 handle_purchased_songs：appid 必须是数字，身份保持概念版。
     let dm = json!({
-        "appid": appid_num(),
+        "appid": ctx.identity.appid_num(),
         "userid": userid,
         "token": token,
         "page": q_num(q, "page", 1),
         "pagesize": q_num(q, "pagesize", 15),
-        "clientver": CLIENT_VER.to_string(),
+        "clientver": ctx.identity.clientver(),
         "deleted": 0,
     });
     forward(
         q, ctx, "POST", "/openapi/v1/copyright/get_album_goods", None,
         None, Some(dm), "android", &[], false, false,
     )
-}
-
-/// `config::APP_ID` 是字符串，但部分上游 Go 接口的 appid 字段是 int。
-fn appid_num() -> i64 {
-    APP_ID.parse::<i64>().unwrap_or(3116)
 }
 
 #[cfg(test)]

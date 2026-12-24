@@ -396,7 +396,7 @@ fn handle_request(mut request: Request, _data_dir: &str) -> Result<(), String> {
         cors_headers.push(("Access-Control-Allow-Origin".into(), origin));
         cors_headers.push((
             "Access-Control-Allow-Headers".into(),
-            "Authorization,X-Requested-With,Content-Type,Cache-Control".into(),
+            "Authorization,X-Requested-With,Content-Type,Cache-Control,X-Kugou-Platform".into(),
         ));
         cors_headers.push((
             "Access-Control-Allow-Methods".into(),
@@ -511,58 +511,6 @@ fn handle_request(mut request: Request, _data_dir: &str) -> Result<(), String> {
     };
     let body_is_buffer = ct.contains("application/octet-stream");
 
-    // ---- apicache: check hit before dispatching ----
-    let hostname = headers
-        .get("host")
-        .map(|h| h.split(':').next().unwrap_or(h).to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_string());
-    let cache_key = format!("{}{}", hostname, url);
-    let bypass = headers.get("x-apicache-bypass").is_some()
-        || headers.get("x-apicache-force-fetch").is_some()
-        // 酷狗扫码轮询端点：响应就是「此刻的扫码状态」，缓存 120s 会让前端每轮都
-        // 拿到同一个旧状态。客户端虽然也会带 x-apicache-bypass，但这里做服务端兜底，
-        // 避免任何调用方漏带。
-        || matches!(path.as_str(), "/login/qr/check")
-        // 伴奏对齐：结果完全取决于请求体里的两路 PCM，但 apicache 的 key 只有
-        // `host + url`（不含 body），URL 又是恒定的 → 第一次算出的偏移会被复用
-        // 给之后所有歌曲。真机实测：四首不同的歌返回完全相同的
-        // offset/conf/bpm 四元组（-79/0.777/131.8/131.8 重复出现），
-        // 表现为"有的歌永远对不齐"。这类"输入在 body 里"的接口必须绕过缓存。
-        || matches!(path.as_str(), "/accompaniment/align")
-        // 概念版有状态端点：apicache 的 key 只有 `host + url`（不含 body），
-        // 这些接口的语义全在请求体里（上传批次 / 私人FM 的 action / 榜单分页 / 新歌去重历史），
-        // 一旦命中缓存就会静默丢上报或永远拿到同一批结果。
-        || matches!(
-            path.as_str(),
-            "/youth/playhistory/upload"
-                | "/youth/listen/level/rank"
-                | "/ai/free/radio/song"
-                | "/newsong/recommend"
-        );
-
-    if !bypass {
-        if let Some(entry) = CACHE.get_or_init(crate::cache::Cache::new).get(&cache_key) {
-            let remaining = (CACHE_DURATION - (crate::cache::now_epoch_secs() - entry.timestamp))
-                .max(0.0);
-            let cache_control = format!("max-age={:.0}", remaining);
-            // entry 为 Arc<CacheEntry>：此处唯一一次 data 拷贝（tiny_http 写 socket 需要所有权）
-            let mut resp =
-                Response::from_data(entry.data.clone()).with_status_code(entry.status);
-            for (k, v) in &cors_headers {
-                resp = resp.with_header(make_header(k, v)?);
-            }
-            for (k, v) in &entry.headers {
-                if k.eq_ignore_ascii_case("cache-control") {
-                    continue;
-                }
-                resp = resp.with_header(make_header(k, v)?);
-            }
-            resp = resp.with_header(make_header("cache-control", &cache_control)?);
-            request.respond(resp).map_err(|e| e.to_string())?;
-            return Ok(());
-        }
-    }
-
     // ---- cookie parse (Express middleware) ----
     let mut cookies: Map<String, Value> = Map::new();
     if let Some(cookie_header) = headers.get("cookie") {
@@ -572,13 +520,6 @@ fn handle_request(mut request: Request, _data_dir: &str) -> Result<(), String> {
     // platform-cookie injection
     let cookie_suffix = "; PATH=/";
     let mut set_cookies: Vec<String> = Vec::new();
-    ensure_cookie(
-        &mut cookies,
-        "KUGOU_API_PLATFORM",
-        "lite",
-        cookie_suffix,
-        &mut set_cookies,
-    );
     ensure_cookie(
         &mut cookies,
         "KUGOU_API_MID",
@@ -629,7 +570,108 @@ fn handle_request(mut request: Request, _data_dir: &str) -> Result<(), String> {
     };
     let binary_body: Option<Arc<[u8]>> = body_is_buffer.then(|| Arc::from(body_bytes));
 
-    let query = build_query(&req, &cookies, &body_value, body_is_buffer);
+    let mut query = build_query(&req, &cookies, &body_value, body_is_buffer);
+
+    // ---- 账号身份选择：query identity > X-Kugou-Platform 头 > cookie > 默认 lite ----
+    // 显式传了非法值直接 400，避免调用方以为切到了标准版却静默落回 lite。
+    if let Some(raw) = query.get("identity").and_then(Value::as_str) {
+        if !raw.trim().is_empty() && crate::identity::Platform::parse(raw).is_none() {
+            let body = json_stringify(&json!({
+                "status": 0,
+                "error_code": 400,
+                "errmsg": format!("未知 identity：{raw}（支持 lite / standard）"),
+            }));
+            let mut resp = Response::from_data(body.into_bytes()).with_status_code(400);
+            for (k, v) in &cors_headers {
+                resp = resp.with_header(make_header(k, v)?);
+            }
+            resp = resp.with_header(make_header("Content-Type", "application/json; charset=utf-8")?);
+            request.respond(resp).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    }
+    let platform_header = req.headers.get("x-kugou-platform").map(String::as_str);
+    let identity = crate::identity::resolve_from_parts(&query, platform_header);
+    {
+        let mut cookie = query
+            .get("cookie")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let prev = cookie
+            .get("KUGOU_API_PLATFORM")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if prev != identity.as_str() {
+            if let Some(m) = cookie.as_object_mut() {
+                m.insert(
+                    "KUGOU_API_PLATFORM".to_string(),
+                    json!(identity.as_str()),
+                );
+            }
+            if let Some(m) = query.as_object_mut() {
+                m.insert("cookie".to_string(), cookie);
+            }
+            set_cookies.push(format!("KUGOU_API_PLATFORM={}; PATH=/", identity.as_str()));
+        }
+    }
+    // identity 只用于本地选择，不透传给上游模块/参数。
+    if let Some(m) = query.as_object_mut() {
+        m.remove("identity");
+    }
+
+    // ---- apicache: check hit before dispatching ----
+    let hostname = req
+        .headers
+        .get("host")
+        .map(|h| h.split(':').next().unwrap_or(h).to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    // 身份必须进入缓存 key：同一 URL 在 lite/standard 下返回不同上游结果。
+    let cache_key = format!("{}|id={}{}", hostname, identity.as_str(), url);
+    let bypass = req.headers.get("x-apicache-bypass").is_some()
+        || req.headers.get("x-apicache-force-fetch").is_some()
+        // 酷狗扫码轮询端点：响应就是「此刻的扫码状态」，缓存 120s 会让前端每轮都
+        // 拿到同一个旧状态。客户端虽然也会带 x-apicache-bypass，但这里做服务端兜底，
+        // 避免任何调用方漏带。
+        || matches!(path.as_str(), "/login/qr/check")
+        // 伴奏对齐：结果完全取决于请求体里的两路 PCM，但 apicache 的 key 只有
+        // `host + url`（不含 body），URL 又是恒定的 → 第一次算出的偏移会被复用
+        // 给之后所有歌曲。真机实测：四首不同的歌返回完全相同的
+        // offset/conf/bpm 四元组（-79/0.777/131.8/131.8 重复出现），
+        // 表现为"有的歌永远对不齐"。这类"输入在 body 里"的接口必须绕过缓存。
+        || matches!(path.as_str(), "/accompaniment/align")
+        // 概念版有状态端点：apicache 的 key 只有 `host + url`（不含 body），
+        // 这些接口的语义全在请求体里（上传批次 / 私人FM 的 action / 榜单分页 / 新歌去重历史），
+        // 一旦命中缓存就会静默丢上报或永远拿到同一批结果。
+        || matches!(
+            path.as_str(),
+            "/youth/playhistory/upload"
+                | "/youth/listen/level/rank"
+                | "/ai/free/radio/song"
+                | "/newsong/recommend"
+        );
+
+    if !bypass {
+        if let Some(entry) = CACHE.get_or_init(crate::cache::Cache::new).get(&cache_key) {
+            let remaining = (CACHE_DURATION - (crate::cache::now_epoch_secs() - entry.timestamp))
+                .max(0.0);
+            let cache_control = format!("max-age={:.0}", remaining);
+            // entry 为 Arc<CacheEntry>：此处唯一一次 data 拷贝（tiny_http 写 socket 需要所有权）
+            let mut resp =
+                Response::from_data(entry.data.clone()).with_status_code(entry.status);
+            for (k, v) in &cors_headers {
+                resp = resp.with_header(make_header(k, v)?);
+            }
+            for (k, v) in &entry.headers {
+                if k.eq_ignore_ascii_case("cache-control") {
+                    continue;
+                }
+                resp = resp.with_header(make_header(k, v)?);
+            }
+            resp = resp.with_header(make_header("cache-control", &cache_control)?);
+            request.respond(resp).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    }
     let no_cookie = query_truthy(&query, "noCookie");
 
     // ---- module dispatch ----
@@ -639,9 +681,37 @@ fn handle_request(mut request: Request, _data_dir: &str) -> Result<(), String> {
             let ctx = Ctx {
                 ip: String::new(),
                 body_bytes: binary_body.clone(),
+                identity,
             };
+            if !identity.allows_concept_only() {
+                if let Some(capability) = crate::identity::concept_only_capability(&path) {
+                    let denied = ModuleResponse {
+                        status: 403,
+                        body: BodyValue::Json(json!({
+                            "status": 0,
+                            "error_code": 403,
+                            "errmsg": "该能力为概念版(lite)专属，当前账号身份为 standard，已停用",
+                            "capability": capability,
+                            "identity": identity.as_str(),
+                        })),
+                        cookie: Vec::new(),
+                        headers: std::collections::HashMap::new(),
+                    };
+                    return respond_module(
+                        request,
+                        Err(denied),
+                        &cors_headers,
+                        &mut set_cookies,
+                        no_cookie,
+                        &cache_key,
+                        bypass,
+                        false,
+                        identity,
+                    );
+                }
+            }
             let result = module_fn(&query, &ctx);
-            return respond_module(request, result, &cors_headers, &mut set_cookies, no_cookie, &cache_key, bypass, *route == "/register/dev");
+            return respond_module(request, result, &cors_headers, &mut set_cookies, no_cookie, &cache_key, bypass, *route == "/register/dev", identity);
         }
     }
 
@@ -665,6 +735,7 @@ fn respond_module(
     cache_key: &str,
     bypass: bool,
     is_register_dev: bool,
+    identity: crate::identity::Platform,
 ) -> Result<(), String> {
     let mut mr = result.unwrap_or_else(|e| e);
     let status = mr.status;
@@ -674,6 +745,7 @@ fn respond_module(
     }
 
     let mut headers: Vec<(String, String)> = Vec::new();
+    headers.push(("X-Kugou-Identity".to_string(), identity.as_str().to_string()));
     for (k, v) in cors_headers {
         headers.push((k.clone(), v.clone()));
     }

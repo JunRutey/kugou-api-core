@@ -12,15 +12,14 @@
 //!     （clear_default_params，对齐 JS clearDefaultParams），参与 android（概念版
 //!     lite）签名；token/userid 不进 query（与 JS 一致，token 只走密文）。
 //!
-//! ⚠️ 身份必须留在概念版（默认 lite 签名 appid=3116/clientver=11440 + lite RSA
-//! 公钥）：本 App 的登录 token 全部由概念版身份签发，上游按 token 的签发身份
-//! 校验 appid——换标准版 1005 一律回 error_code=20018（同 blacklist.rs 注释）。
+//! 身份由 `ctx.identity` 决定：query appid/clientver、RSA 公钥、UA 与 Android
+//! 签名盐随 lite/standard 切换；token 必须与身份匹配（跨身份会 20018）。
 //! 更新接口的 10 个偏好字段放明文 body.data（逐个字符串化，字段序 data 在 params
 //! 之前），空字符串=清除该字段（上游语义，透传即可）。
 
 use crate::cache::now_epoch_secs;
-use crate::config::{APP_ID, CLIENT_VER};
-use crate::crypto::{crypto_aes_encrypt, hex_encode, rsa_encrypt2};
+use crate::crypto::{crypto_aes_encrypt, hex_encode, rsa_encrypt2_with_key};
+use crate::identity::Platform;
 use crate::modules::comment_send::bad_request;
 use crate::modules::{
     c_str, forward, param_or_cookie_num, param_or_cookie_str, q_str, Ctx,
@@ -94,8 +93,8 @@ fn stringify_pref(v: &Value) -> String {
 
 /// RSA `p` 字段：rsaEncrypt2(JSON.stringify({ key, clienttime: String(clienttime) }))。
 /// ⚠️ 字段序 key 在前（serde_json preserve_order 下逐字节对齐 JS）。
-fn encrypted_p(key: &str, clienttime: i64) -> String {
-    rsa_encrypt2(&json_stringify(&json!({
+fn encrypted_p(key: &str, clienttime: i64, identity: Platform) -> String {
+    rsa_encrypt2_with_key(identity.rsa_public_key(), &json_stringify(&json!({
         "key": key,
         "clienttime": clienttime.to_string(),
     })))
@@ -103,10 +102,10 @@ fn encrypted_p(key: &str, clienttime: i64) -> String {
 
 /// query 6 项：appid/clientver 用概念版数字值（上游 JS util/config.json 的
 /// liteAppid/liteClientver 为数字类型）。
-fn gateway_params(clienttime: i64, mid: &str, dfid: &str, uuid: &str) -> Value {
+fn gateway_params(identity: Platform, clienttime: i64, mid: &str, dfid: &str, uuid: &str) -> Value {
     json!({
-        "appid": APP_ID.parse::<i64>().unwrap_or(3116),
-        "clientver": CLIENT_VER.parse::<i64>().unwrap_or(11440),
+        "appid": identity.appid_num(),
+        "clientver": identity.clientver_num(),
         "clienttime": clienttime,
         "mid": mid,
         "dfid": dfid,
@@ -117,6 +116,7 @@ fn gateway_params(clienttime: i64, mid: &str, dfid: &str, uuid: &str) -> Value {
 /// user_preference.js → /user/preference（获取听歌偏好：性别/年龄段/语言/风格/
 /// 推荐模式/推荐强度等）。
 pub fn handle_get(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
+    let identity = ctx.identity;
     let token = param_or_cookie_str(q, "token", "");
     let userid = param_or_cookie_num(q, "userid", 0);
     let clienttime = now_epoch_secs() as i64;
@@ -134,20 +134,20 @@ pub fn handle_get(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse
     let body = json!({
         "plat": 1,
         "userid": userid,
-        "p": encrypted_p(&str_g2, clienttime),
+        "p": encrypted_p(&str_g2, clienttime, identity),
         "params": aes_hex,
     });
 
     // UA 模板对齐 JS：Android15-1070-<clientver>-201-0-get_user_conf-wifi。
     // KG-Rec/KG-RC 已由 request.rs base_headers 统一带上，无需重复。
-    let ua = format!("Android15-1070-{}-201-0-get_user_conf-wifi", CLIENT_VER);
+    let ua = format!("Android15-1070-{}-201-0-get_user_conf-wifi", identity.clientver());
     forward(
         q,
         ctx,
         "POST",
         "/userpreferservice/v1/get_user_conf",
         None,
-        Some(gateway_params(clienttime, &mid, &dfid, &uuid)),
+        Some(gateway_params(identity, clienttime, &mid, &dfid, &uuid)),
         Some(body),
         "android",
         &[("User-Agent", ua.as_str())],
@@ -159,6 +159,7 @@ pub fn handle_get(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse
 /// user_preference_update.js → /user/preference/update（更新听歌偏好）。
 /// 至少一个白名单字段，否则 400；字段值逐个字符串化后放明文 body.data。
 pub fn handle_update(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
+    let identity = ctx.identity;
     let mut data = Map::new();
     for key in UPDATE_FIELDS {
         if let Some(v) = body_or_param(q, key) {
@@ -191,18 +192,18 @@ pub fn handle_update(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleRespo
     let mut body = Map::new();
     body.insert("plat".to_string(), json!(1));
     body.insert("userid".to_string(), json!(userid));
-    body.insert("p".to_string(), json!(encrypted_p(&str_g2, clienttime)));
+    body.insert("p".to_string(), json!(encrypted_p(&str_g2, clienttime, identity)));
     body.insert("data".to_string(), Value::Object(data));
     body.insert("params".to_string(), json!(aes_hex));
 
-    let ua = format!("Android15-1070-{}-201-0-update_user_conf-wifi", CLIENT_VER);
+    let ua = format!("Android15-1070-{}-201-0-update_user_conf-wifi", identity.clientver());
     forward(
         q,
         ctx,
         "POST",
         "/userpreferservice/v1/update_user_conf",
         None,
-        Some(gateway_params(clienttime, &mid, &dfid, &uuid)),
+        Some(gateway_params(identity, clienttime, &mid, &dfid, &uuid)),
         Some(Value::Object(body)),
         "android",
         &[("User-Agent", ua.as_str())],

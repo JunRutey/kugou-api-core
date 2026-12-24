@@ -80,10 +80,10 @@ pub fn handle_privilege_lite(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, Mod
         }
     }
     let data_map = json!({
-        "appid": 3116,
+        "appid": ctx.identity.appid_num(),
         "area_code": 1,
         "behavior": "play",
-        "clientver": 11440,
+        "clientver": ctx.identity.clientver_num(),
         "need_hash_offset": 1,
         "relate": 1,
         "support_verify": 1,

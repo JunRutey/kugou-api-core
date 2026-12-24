@@ -367,6 +367,11 @@ pub fn rsa_encrypt2(data: &str) -> String {
     hex_encode(&rsa_pkcs1v15_encrypt(PUBLIC_LITE_RAS_KEY, data.as_bytes()))
 }
 
+/// `rsaEncrypt2` 通用实现：按身份/公钥做 PKCS#1 v1.5 加密（hex）。
+pub fn rsa_encrypt2_with_key(public_key: &str, data: &str) -> String {
+    hex_encode(&rsa_pkcs1v15_encrypt(public_key, data.as_bytes()))
+}
+
 /// playlistAesEncrypt(data) => { key, str(base64) }. AES-128-CBC with md5-derived key/iv.
 pub fn playlist_aes_encrypt(data: &str) -> (String, String) {
     let key = crate::util::random_string_lower(6);

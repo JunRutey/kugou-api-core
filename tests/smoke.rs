@@ -1026,7 +1026,7 @@ fn video_barrage_handle_requires_video_id_or_hash() {
     use serde_json::json;
 
     // video_id 与 hash 皆空 → 400，body 含 error_code = 400（不触网）。
-    let ctx = Ctx { ip: String::new(), body_bytes: None };
+    let ctx = Ctx { ip: String::new(), body_bytes: None, identity: kugou_api_core::identity::Platform::Lite };
     let result = handle(&json!({}), &ctx);
     assert!(result.is_err(), "两者皆空应返回 Err(400)");
     let resp = result.err().unwrap();
@@ -1113,7 +1113,7 @@ fn video_barrage_send_requires_content() {
     use kugou_api_core::modules::video_barrage::handle_send;
     use serde_json::json;
 
-    let ctx = Ctx { ip: String::new(), body_bytes: None };
+    let ctx = Ctx { ip: String::new(), body_bytes: None, identity: kugou_api_core::identity::Platform::Lite };
     let result = handle_send(&json!({ "video_id": "VID1" }), &ctx);
     assert!(result.is_err(), "content 为空应返回 Err(400)");
     let resp = result.err().unwrap();
@@ -1131,7 +1131,7 @@ fn video_barrage_send_requires_video_id_or_hash() {
     use kugou_api_core::modules::video_barrage::handle_send;
     use serde_json::json;
 
-    let ctx = Ctx { ip: String::new(), body_bytes: None };
+    let ctx = Ctx { ip: String::new(), body_bytes: None, identity: kugou_api_core::identity::Platform::Lite };
     let result = handle_send(&json!({ "content": "hi" }), &ctx);
     assert!(result.is_err(), "两者皆空应返回 Err(400)");
     let resp = result.err().unwrap();
@@ -1258,7 +1258,7 @@ fn song_barrage_handle_requires_special_id_or_hash() {
     use serde_json::json;
 
     // special_id 与 hash 皆空 → 400，body 含 error_code = 400（不触网）。
-    let ctx = Ctx { ip: String::new(), body_bytes: None };
+    let ctx = Ctx { ip: String::new(), body_bytes: None, identity: kugou_api_core::identity::Platform::Lite };
     let result = handle(&json!({}), &ctx);
     assert!(result.is_err(), "两者皆空应返回 Err(400)");
     let resp = result.err().unwrap();
@@ -1304,7 +1304,7 @@ fn song_barrage_send_requires_content() {
     use kugou_api_core::modules::song_barrage::handle_send;
     use serde_json::json;
 
-    let ctx = Ctx { ip: String::new(), body_bytes: None };
+    let ctx = Ctx { ip: String::new(), body_bytes: None, identity: kugou_api_core::identity::Platform::Lite };
     let result = handle_send(&json!({ "special_id": "SID1" }), &ctx);
     assert!(result.is_err(), "content 为空应返回 Err(400)");
     let resp = result.err().unwrap();
@@ -1800,6 +1800,7 @@ fn playlist_v4_modify_live_probe() {
     let ctx = Ctx {
         ip: String::new(),
         body_bytes: None,
+        identity: kugou_api_core::identity::Platform::Lite,
     };
     match playlist::handle_update(&q, &ctx) {
         Ok(res) => println!(
@@ -1851,6 +1852,7 @@ fn playlist_v4_list_sort_live_probe() {
     let ctx = Ctx {
         ip: String::new(),
         body_bytes: None,
+        identity: kugou_api_core::identity::Platform::Lite,
     };
     match playlist::handle_sort(&q, &ctx) {
         Ok(res) => println!(
@@ -1913,6 +1915,7 @@ fn playlist_v4_sort_variants_live_probe() {
     let ctx = Ctx {
         ip: String::new(),
         body_bytes: None,
+        identity: kugou_api_core::identity::Platform::Lite,
     };
     let total_ver = env("KG_TOTAL_VER").parse::<i64>().unwrap_or(0);
     let sort_data = env("KG_SORT_DATA");

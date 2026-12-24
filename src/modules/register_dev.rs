@@ -1,6 +1,6 @@
 //! register_dev.js → /register/dev（设备注册，获取 dfid）。
 
-use crate::crypto::{playlist_aes_decrypt, playlist_aes_encrypt, rsa_encrypt2};
+use crate::crypto::{playlist_aes_decrypt, playlist_aes_encrypt, rsa_encrypt2_with_key};
 use crate::device::DeviceConfig;
 use crate::modules::{c_str, param_or_cookie_num, param_or_cookie_str, q_cookie, q_num, q_str, Ctx};
 use crate::request::{BodyValue, ModuleResponse, RequestOptions};
@@ -69,7 +69,8 @@ pub fn handle(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
     let data_json = json_stringify(&Value::Object(dm));
     let (key, aes_str) = playlist_aes_encrypt(&data_json);
     let p_body = json_stringify(&json!({ "aes": key, "uid": userid, "token": token }));
-    let p = rsa_encrypt2(&p_body);
+    // 标准版设备注册使用标准 RSA 公钥；概念版仍用 lite 公钥。
+    let p = rsa_encrypt2_with_key(ctx.identity.rsa_public_key(), &p_body);
 
     let opts = RequestOptions::new("/risk/v2/r_register_dev")
         .base_url("https://userservice.kugou.com")
@@ -78,7 +79,8 @@ pub fn handle(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
         .string_body(aes_str)
         .encrypt_type("android")
         .cookie(q_cookie(q))
-        .response_type("arraybuffer");
+        .response_type("arraybuffer")
+        .identity(ctx.identity);
 
     let res = ctx.send(&opts)?;
     let b64 = res.body.to_base64();

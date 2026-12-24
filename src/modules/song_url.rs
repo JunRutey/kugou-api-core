@@ -2,12 +2,22 @@
 //! 与 song_url_new.js（/song/url/new）不同：走 trackercdn v5/url。
 
 use crate::device::DeviceConfig;
+use crate::identity::Platform;
 use crate::modules::quality::infer_single;
 use crate::modules::{c_str, q_cookie, q_num, q_str, Ctx};
 use crate::request::{ModuleResponse, RequestOptions};
 use serde_json::{json, Value};
 
+/// 上游 song_url.js 的流身份参数：(pid, page_id)。
+pub fn stream_identity_defaults(identity: Platform) -> (i64, i64) {
+    match identity {
+        Platform::Lite => (411, 967177915),
+        Platform::Standard => (2, 151369488),
+    }
+}
+
 pub fn handle(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
+    let identity = ctx.identity;
     let hash = q_str(q, "hash", "").to_ascii_lowercase();
     // 不再注入收藏页 ppage_id 默认值：历史上它被用来尝试解锁已收藏的无版权
     // 歌曲，属于无 VIP 权益旁路。只有调用方明确传入时才透传。
@@ -119,17 +129,21 @@ pub fn handle(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
         }
     };
 
+    // 标准版上游 song_url.js 使用 pid=2 / page_id=151369488；
+    // 概念版（lite）使用 pid=411 / page_id=967177915。
+    // `ppage_id` 仍然只在调用方显式传入时透传，不恢复默认注入（避免权益旁路）。
+    let (pid, page_id) = stream_identity_defaults(identity);
     let mut pm = json!({
         "album_id": q_num(q, "album_id", 0),
         "area_code": 1,
         "hash": hash,
         "ssa_flag": "is_fromtrack",
         "version": 11430,
-        "page_id": 967177915,
+        "page_id": page_id,
         "quality": quality,
         "album_audio_id": q_num(q, "album_audio_id", 0),
         "behavior": "play",
-        "pid": 411,
+        "pid": pid,
         "cmd": 26,
         "pidversion": 3001,
         "IsFreePart": if q.get("free_part").is_some() { 1 } else { 0 },
@@ -160,7 +174,8 @@ pub fn handle(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
         .encrypt_type("android")
         .encrypt_key(true)
         .header("x-router", "trackercdn.kugou.com")
-        .cookie(cookie);
+        .cookie(cookie)
+        .identity(identity);
     let mut res = ctx.send(&opts)?;
 
     // /v5/url 是按 quality 请求的：上游要么给该音质的链接、要么在 fail_process
@@ -197,6 +212,18 @@ pub fn handle(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
         }
     }
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stream_identity_defaults;
+    use crate::identity::Platform;
+
+    #[test]
+    fn stream_defaults_match_upstream_by_identity() {
+        assert_eq!(stream_identity_defaults(Platform::Lite), (411, 967177915));
+        assert_eq!(stream_identity_defaults(Platform::Standard), (2, 151369488));
+    }
 }
 
 /// 请求音质不可用时，上游常常**静默**给出一个更低音质的链接（而不是在

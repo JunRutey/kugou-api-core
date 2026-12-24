@@ -17,6 +17,7 @@ pub mod config;
 pub mod crypto;
 pub mod device;
 pub mod helper;
+pub mod identity;
 pub mod mss_http;
 pub mod modules;
 pub mod request;

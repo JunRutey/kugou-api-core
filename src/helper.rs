@@ -1,4 +1,5 @@
 use crate::crypto::{md5_hex, md5_hex_4};
+use crate::identity::Platform;
 use serde_json::Value;
 
 pub const ROUTE: &str = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA";
@@ -33,31 +34,44 @@ pub fn params_joined_sorted(params: &Value) -> String {
 }
 
 pub fn signature_android_params(params: &Value, data: &[u8], is_buffer: bool) -> String {
+    signature_android_params_with_salt(crate::identity::LITE_ANDROID_SALT, params, data, is_buffer)
+}
+
+/// Android 签名通用实现：`MD5(盐 + 排序后 k=v 串 + 请求体 + 盐)`。
+pub fn signature_android_params_with_salt(
+    salt: &str,
+    params: &Value,
+    data: &[u8],
+    is_buffer: bool,
+) -> String {
     let params_string = params_joined_sorted(params);
     if is_buffer {
-        md5_hex_4(ROUTE.as_bytes(), params_string.as_bytes(), data, ROUTE.as_bytes())
+        md5_hex_4(salt.as_bytes(), params_string.as_bytes(), data, salt.as_bytes())
     } else {
         let data_str = std::str::from_utf8(data).unwrap_or("");
-        md5_hex(format!("{}{}{}{}", ROUTE, params_string, data_str, ROUTE).as_bytes())
+        md5_hex(format!("{}{}{}{}", salt, params_string, data_str, salt).as_bytes())
     }
 }
 
 /// 标准版(非概念版) Android signature：盐用 OIlwieks28dk2k092lksi2UIkp。
 /// 刷刷(brush) feed 接口 appid=1005 需要，否则上游报 20006 签名错误。
 pub fn signature_android_params_standard(params: &Value, data: &[u8], is_buffer: bool) -> String {
-    const STANDARD_ROUTE: &str = "OIlwieks28dk2k092lksi2UIkp";
-    let params_string = params_joined_sorted(params);
-    if is_buffer {
-        md5_hex_4(
-            STANDARD_ROUTE.as_bytes(),
-            params_string.as_bytes(),
-            data,
-            STANDARD_ROUTE.as_bytes(),
-        )
-    } else {
-        let data_str = std::str::from_utf8(data).unwrap_or("");
-        md5_hex(format!("{}{}{}{}", STANDARD_ROUTE, params_string, data_str, STANDARD_ROUTE).as_bytes())
-    }
+    signature_android_params_with_salt(
+        crate::identity::STANDARD_ANDROID_SALT,
+        params,
+        data,
+        is_buffer,
+    )
+}
+
+/// 按账号身份选择 Android 签名盐。
+pub fn signature_android_params_for(
+    identity: Platform,
+    params: &Value,
+    data: &[u8],
+    is_buffer: bool,
+) -> String {
+    signature_android_params_with_salt(identity.android_salt(), params, data, is_buffer)
 }
 
 pub fn signature_web_params(params: &Value) -> String {
@@ -104,9 +118,31 @@ pub fn signature_register_params(params: &Value) -> String {
 }
 
 pub fn sign_key(hash: &str, mid: &str, userid: &str, appid: &str) -> String {
+    sign_key_with_salt(crate::identity::LITE_SIGN_KEY_SALT, hash, mid, userid, appid)
+}
+
+/// `signKey` 通用实现：`MD5(hash + 盐 + appid + mid + userid)`。
+pub fn sign_key_with_salt(
+    salt: &str,
+    hash: &str,
+    mid: &str,
+    userid: &str,
+    appid: &str,
+) -> String {
     let appid = if appid.is_empty() { "3116" } else { appid };
-    let uid = if userid.is_empty() { "0" } else { userid };
-    md5_hex(format!("{}{}{}{}{}", hash, SIGN_KEY_STR, appid, mid, uid).as_bytes())
+    // JS `userid || 0`：缺失（undefined/null/空串）都按 0 处理。
+    let uid = if userid.is_empty() || userid == "undefined" || userid == "null" {
+        "0"
+    } else {
+        userid
+    };
+    md5_hex(format!("{}{}{}{}{}", hash, salt, appid, mid, uid).as_bytes())
+}
+
+/// 按身份计算 `signKey`（appid 缺省取身份默认值）。
+pub fn sign_key_for(identity: Platform, hash: &str, mid: &str, userid: &str, appid: &str) -> String {
+    let appid = if appid.is_empty() { identity.appid() } else { appid };
+    sign_key_with_salt(identity.sign_key_salt(), hash, mid, userid, appid)
 }
 
 pub fn sign_cloud_key(hash: &str, pid: &str) -> String {
@@ -122,7 +158,24 @@ pub fn sign_params_key(data: &str, appid: &str, clientver: &str) -> String {
 /// 刷刷(brush) feed 接口只认标准版(非概念版)签名：
 /// key = md5(1005 + 标准盐 + 20489 + data)，与 JS 标准版 signParamsKey(dateTime) 对齐。
 pub fn sign_params_key_standard(data: &str) -> String {
-    md5_hex(format!("1005{}20489{}", "OIlwieks28dk2k092lksi2UIkp", data).as_bytes())
+    sign_params_key_with_salt(
+        crate::identity::STANDARD_ANDROID_SALT,
+        data,
+        crate::identity::STANDARD_APP_ID,
+        crate::identity::STANDARD_CLIENT_VER,
+    )
+}
+
+/// `signParamsKey` 通用实现：`MD5(appid + 盐 + clientver + data)`。
+pub fn sign_params_key_with_salt(salt: &str, data: &str, appid: &str, clientver: &str) -> String {
+    md5_hex(format!("{}{}{}{}", appid, salt, clientver, data).as_bytes())
+}
+
+/// 按身份计算 `signParamsKey`（appid/clientver 缺省取身份默认值）。
+pub fn sign_params_key_for(identity: Platform, data: &str, appid: &str, clientver: &str) -> String {
+    let appid = if appid.is_empty() { identity.appid() } else { appid };
+    let clientver = if clientver.is_empty() { identity.clientver() } else { clientver };
+    sign_params_key_with_salt(identity.sign_params_key_salt(), data, appid, clientver)
 }
 
 /// signParams used by user_cloud etc.

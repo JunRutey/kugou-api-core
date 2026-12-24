@@ -4,6 +4,7 @@
 
 use crate::cache::now_epoch_secs;
 use crate::crypto::{base64_encode, crypto_aes_decrypt, crypto_aes_encrypt, crypto_rsa_encrypt};
+use crate::identity::Platform;
 use crate::modules::{
     cookie_or_param_str, c_num, c_str, forward, q_cookie, q_num, q_str, q_truthy, Ctx,
 };
@@ -16,6 +17,11 @@ const LITE_T2_KEY: &str = "fd14b35e3f81af3817a20ae7adae7020";
 const LITE_T2_IV: &str = "17a20ae7adae7020";
 const LITE_T1_KEY: &str = "5e4ef500e9597fe004bd09a46d8add98";
 const LITE_T1_IV: &str = "04bd09a46d8add98";
+/// 标准版 token 续期 p3 的固定 AES key/iv（上游 login_token.js）。
+const STANDARD_T3_KEY: &str = "90b8382a1bb4ccdcf063102053fd75b8";
+const STANDARD_T3_IV: &str = "f063102053fd75b8";
+/// 标准版登录/续期使用的固定 t3 占位值。
+const STANDARD_T3_PLACEHOLDER: &str = "MCwwLDAsMCwwLDAsMCwwLDA=";
 
 fn now_ms() -> i64 {
     (now_epoch_secs() * 1000.0) as i64
@@ -39,9 +45,9 @@ fn lite_t1(data: &str) -> String {
     aes_hex_fixed(data, LITE_T1_KEY, LITE_T1_IV)
 }
 
-fn rsa_pk(data: &Value) -> String {
+fn rsa_pk(data: &Value, identity: Platform) -> String {
     let s = crate::util::json_stringify(data);
-    crypto_rsa_encrypt(&s, None).to_uppercase()
+    crypto_rsa_encrypt(&s, Some(identity.rsa_public_key())).to_uppercase()
 }
 
 /// JS `Object.keys(getToken).forEach(k => cookie.push(\`${k}=${getToken[k]}\`))`。
@@ -87,6 +93,7 @@ fn apply_secu_params(body: &mut Value, cookies: &mut Vec<String>, secu_hex: &str
 
 /// login.js → /login（密码登录）。
 pub fn handle_login(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
+    let identity = ctx.identity;
     let date_now = now_ms();
     let pwd = q_str(q, "password", "");
     let encrypt = aes_hex(
@@ -95,7 +102,7 @@ pub fn handle_login(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleRespon
         None,
     );
     let key = encrypt.1.unwrap_or_default();
-    let data_map = json!({
+    let mut data_map = json!({
         "plat": 1,
         "support_multi": 1,
         "clienttime_ms": date_now,
@@ -104,8 +111,14 @@ pub fn handle_login(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleRespon
         "t3": "MCwwLDAsMCwwLDAsMCwwLDA=",
         "username": q.get("username").cloned().unwrap_or(Value::Null),
         "params": encrypt.0,
-        "pk": rsa_pk(&json!({ "clienttime_ms": date_now, "key": key })),
+        "pk": rsa_pk(&json!({ "clienttime_ms": date_now, "key": key }), identity),
     });
+    // 标准版登录体与上游 login.js 一致：额外带设备 dev（用于风控关联设备）。
+    if identity == Platform::Standard {
+        if let Some(obj) = data_map.as_object_mut() {
+            obj.insert("dev".to_string(), json!(c_str(q, "KUGOU_API_DEV")));
+        }
+    }
     let mut res = forward(
         q, ctx, "POST", "/v9/login_by_pwd", None, None, Some(data_map), "android",
         &[("x-router", "login.user.kugou.com")], false, false,
@@ -136,6 +149,7 @@ pub fn handle_login(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleRespon
 
 /// login_cellphone.js → /login/cellphone（手机验证码登录）。
 pub fn handle_cellphone(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
+    let identity = ctx.identity;
     let date_time = now_ms();
     let mobile = q_str(q, "mobile", "");
     let code = q_str(q, "code", "");
@@ -165,36 +179,63 @@ pub fn handle_cellphone(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleRe
             c
         }
     };
-    let t2 = lite_t2(&format!(
-        "{}|0f607264fc6318a92b9e13c65db7cd3c|{}|{}|{}",
-        c_str(q, "KUGOU_API_GUID"),
-        c_str(q, "KUGOU_API_MAC"),
-        c_str(q, "KUGOU_API_DEV"),
-        date_time
-    ));
-    let t1 = lite_t1(&format!("|{}", date_time));
     let mut m = Map::new();
     m.insert("plat".into(), json!(1));
     m.insert("support_multi".into(), json!(1));
-    m.insert("t1".into(), json!(t1));
-    m.insert("t2".into(), json!(t2));
+    if identity == Platform::Lite {
+        let t2 = lite_t2(&format!(
+            "{}|0f607264fc6318a92b9e13c65db7cd3c|{}|{}|{}",
+            c_str(q, "KUGOU_API_GUID"),
+            c_str(q, "KUGOU_API_MAC"),
+            c_str(q, "KUGOU_API_DEV"),
+            date_time
+        ));
+        let t1 = lite_t1(&format!("|{}", date_time));
+        m.insert("t1".into(), json!(t1));
+        m.insert("t2".into(), json!(t2));
+    } else {
+        // 标准版上游 login_cellphone.js：t1/t2 固定为 0，不使用 lite 的 t1/t2 密钥。
+        m.insert("t1".into(), json!(0));
+        m.insert("t2".into(), json!(0));
+    }
     m.insert("clienttime_ms".into(), json!(date_time));
     m.insert("mobile".into(), json!(masked_mobile));
-    m.insert("key".into(), json!(crate::helper::sign_params_key(
-        &date_time.to_string(), "", ""
-    )));
-    m.insert("pk".into(), json!(rsa_pk(&json!({ "clienttime_ms": date_time, "key": key }))));
+    m.insert(
+        "key".into(),
+        json!(crate::helper::sign_params_key_for(
+            identity,
+            &date_time.to_string(),
+            "",
+            ""
+        )),
+    );
+    m.insert(
+        "pk".into(),
+        json!(rsa_pk(
+            &json!({ "clienttime_ms": date_time, "key": key }),
+            identity
+        )),
+    );
     m.insert("params".into(), json!(encrypt.0));
     if !q_str(q, "userid", "").is_empty() {
         m.insert("userid".into(), json!(q_str(q, "userid", "")));
     }
-    m.insert("dfid".into(), json!(dfid));
-    m.insert("dev".into(), json!(c_str(q, "KUGOU_API_DEV")));
-    m.insert("gitversion".into(), json!("5f0b7c4"));
+    if identity == Platform::Lite {
+        m.insert("dfid".into(), json!(dfid));
+        m.insert("dev".into(), json!(c_str(q, "KUGOU_API_DEV")));
+        m.insert("gitversion".into(), json!("5f0b7c4"));
+    } else {
+        m.insert("t3".into(), json!(STANDARD_T3_PLACEHOLDER));
+    }
+    // UA 内嵌版本号与本次身份 clientver 保持一致（标准版=20489，lite=11440）。
+    let login_ua = format!(
+        "Android16-1070-{}-130-0-LOGIN-wifi",
+        identity.clientver()
+    );
     let mut res = forward(
         q, ctx, "POST", "/v7/login_by_verifycode", Some("https://loginserviceretry.kugou.com"),
         None, Some(Value::Object(m)), "android",
-        &[("support-calm", "1"), ("User-Agent", "Android16-1070-11440-130-0-LOGIN-wifi")],
+        &[("support-calm", "1"), ("User-Agent", login_ua.as_str())],
         false, false,
     )?;
     let mut body = res.body.to_json();
@@ -234,6 +275,7 @@ pub fn handle_cellphone(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleRe
 /// 供客户端把列表项的 mid/dfid 与本机比对以标记「本机」——上游响应不含该信息，
 /// Dart 侧自己缓存的 dfid 可能过期，误判会把本机标成可踢设备。
 pub fn handle_device(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
+    let identity = ctx.identity;
     let clienttime_ms = now_ms();
     let token = {
         let p = q_str(q, "token", "");
@@ -261,7 +303,7 @@ pub fn handle_device(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleRespo
         "plat": 1,
         "userid": userid,
         "clienttime_ms": clienttime_ms,
-        "pk": rsa_pk(&json!({ "clienttime_ms": clienttime_ms, "key": key })),
+        "pk": rsa_pk(&json!({ "clienttime_ms": clienttime_ms, "key": key }), identity),
         "params": encrypt.0,
     });
     let mut res = forward(
@@ -278,7 +320,7 @@ pub fn handle_device(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleRespo
 /// 上游契约：token = 'h5' + RSA 无填充('moc.uoguk.59::' + token) hex 大写；
 /// 被踢设备的 t_mid/t/t_appid/t_clientver 四元组由调用方从设备列表项（mid/t/appid/ver）
 /// 经 query 传入，缺失时回退本机值；签名交由管线按 encrypt_type="web" 补（web 版盐）。
-fn build_kick_params(q: &Value) -> Value {
+fn build_kick_params(q: &Value, identity: Platform) -> Value {
     let raw_token = {
         let p = q_str(q, "token", "");
         if !p.is_empty() {
@@ -349,8 +391,8 @@ fn build_kick_params(q: &Value) -> Value {
         }
     };
     let mut data_map = Map::new();
-    data_map.insert("appid".to_string(), json!(3116));
-    data_map.insert("clientver".to_string(), json!(11440));
+    data_map.insert("appid".to_string(), json!(identity.appid_num()));
+    data_map.insert("clientver".to_string(), json!(identity.clientver_num()));
     data_map.insert("clienttime".to_string(), json!(clienttime_ms));
     if !mid.is_empty() {
         data_map.insert("mid".to_string(), json!(mid));
@@ -379,7 +421,7 @@ fn build_kick_params(q: &Value) -> Value {
 /// （'moc.uoguk.59::' 前缀 + 128 字节右补零，hex 大写，'h5' 前缀），web 版签名。
 /// （JS 原版引用未定义变量 calculateMid/uuid/dfid/userid/guid，这里按合理语义补齐。）
 pub fn handle_device_kick(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
-    let data_map = build_kick_params(q);
+    let data_map = build_kick_params(q, ctx.identity);
     forward(
         q, ctx, "GET", "/loginservice/v1/dev_logout", None, Some(data_map), None, "web",
         &[("Host", "gateway.kugou.com")], false, false,
@@ -387,18 +429,23 @@ pub fn handle_device_kick(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, Module
 }
 
 /// login_qr_check.js → /login/qr/check（二维码状态检查）。
+pub fn qr_check_params(q: &Value, identity: Platform) -> Value {
+    json!({
+        "plat": 4,
+        "appid": identity.appid_num(),
+        "srcappid": 2919,
+        "qrcode": q_str(q, "key", ""),
+        // 与上游 Node login_qr_check 对齐：扫码校验必须带设备 dev，
+        // 否则签发的 token 在后续 /login/token 续期时可能被判 20018。
+        "dev": c_str(q, "KUGOU_API_DEV"),
+    })
+}
+
 pub fn handle_qr_check(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
+    let identity = ctx.identity;
     let mut res = forward(
         q, ctx, "GET", "/v2/get_userinfo_qrcode", Some("https://login-user.kugou.com"),
-        Some(json!({
-            "plat": 4,
-            "appid": 3116,
-            "srcappid": 2919,
-            "qrcode": q_str(q, "key", ""),
-            // 与上游 Node login_qr_check 对齐：扫码校验必须带设备 dev，
-            // 否则签发的 token 在后续 /login/token 续期时可能被判 20018。
-            "dev": c_str(q, "KUGOU_API_DEV"),
-        })),
+        Some(qr_check_params(q, identity)),
         None, "web", &[], false, false,
     )?;
     let mut body = res.body.to_json();
@@ -470,24 +517,36 @@ pub fn handle_qr_create(q: &Value, _ctx: &Ctx) -> Result<ModuleResponse, ModuleR
 }
 
 /// login_qr_key.js → /login/qr/key（二维码 key 生成）。
-pub fn handle_qr_key(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
+pub fn qr_key_params(q: &Value, identity: Platform) -> Value {
     let appid = if q_str(q, "type", "") == "web" { 1014 } else { 1001 };
+    json!({
+        "appid": appid,
+        "type": 1,
+        "plat": 4,
+        "qrcode_txt": format!(
+            "https://h5.kugou.com/apps/loginQRCode/html/index.html?appid={}&",
+            identity.appid()
+        ),
+        "srcappid": 2919,
+    })
+}
+
+pub fn handle_qr_key(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
+    let identity = ctx.identity;
     forward(
         q, ctx, "GET", "/v2/qrcode", Some("https://login-user.kugou.com"),
-        Some(json!({
-            "appid": appid,
-            "type": 1,
-            "plat": 4,
-            "qrcode_txt": format!("https://h5.kugou.com/apps/loginQRCode/html/index.html?appid={}&", 3116),
-            "srcappid": 2919,
-        })),
+        Some(qr_key_params(q, identity)),
         None, "web", &[], false, false,
     )
 }
 
 /// 构造 /v5/login_by_token 的请求体，返回 (body, 本次随机 AES 临时 key)。
 /// 抽成纯函数便于单测校验各字段类型（尤其 p3 必须是 hex 字符串）。
-fn build_token_refresh_body(q: &Value, date_now: i64) -> (Map<String, Value>, String) {
+fn build_token_refresh_body(
+    q: &Value,
+    date_now: i64,
+    identity: Platform,
+) -> (Map<String, Value>, String) {
     let token = {
         let p = q_str(q, "token", "");
         if !p.is_empty() {
@@ -505,30 +564,18 @@ fn build_token_refresh_body(q: &Value, date_now: i64) -> (Map<String, Value>, St
         }
     };
     let userid = if userid.is_empty() { "0".to_string() } else { userid };
+    let (p3_key, p3_iv) = match identity {
+        Platform::Lite => ("c24f74ca2820225badc01946dba4fdf7", "adc01946dba4fdf7"),
+        Platform::Standard => (STANDARD_T3_KEY, STANDARD_T3_IV),
+    };
     let encrypt = aes_hex(
         &crate::util::json_stringify(&json!({ "clienttime": date_now / 1000, "token": token })),
-        Some("c24f74ca2820225badc01946dba4fdf7"),
-        Some("adc01946dba4fdf7"),
+        Some(p3_key),
+        Some(p3_iv),
     );
     let encrypt_params = aes_hex("{}", None, None);
     let key = encrypt_params.1.unwrap_or_default();
-    let pk = rsa_pk(&json!({ "clienttime_ms": date_now, "key": key }));
-    let t2 = lite_t2(&format!(
-        "{}|0f607264fc6318a92b9e13c65db7cd3c|{}|{}|{}",
-        c_str(q, "KUGOU_API_GUID"),
-        c_str(q, "KUGOU_API_MAC"),
-        c_str(q, "KUGOU_API_DEV"),
-        date_now
-    ));
-    let t1_src = {
-        let c = c_str(q, "t1");
-        if !c.is_empty() {
-            format!("{}|{}", c, date_now)
-        } else {
-            format!("|{}", date_now)
-        }
-    };
-    let t1 = lite_t1(&t1_src);
+    let pk = rsa_pk(&json!({ "clienttime_ms": date_now, "key": key }), identity);
     let dfid = {
         let c = c_str(q, "dfid");
         if c.is_empty() {
@@ -545,24 +592,47 @@ fn build_token_refresh_body(q: &Value, date_now: i64) -> (Map<String, Value>, St
     // 20018（token api error），导致扫码登录后永远拿不到 vip_token。
     m.insert("p3".into(), json!(encrypt.0));
     m.insert("plat".into(), json!(1));
-    m.insert("t1".into(), json!(t1));
-    m.insert("t2".into(), json!(t2));
-    m.insert("t3".into(), json!("MCwwLDAsMCwwLDAsMCwwLDA="));
+    if identity == Platform::Lite {
+        let t2 = lite_t2(&format!(
+            "{}|0f607264fc6318a92b9e13c65db7cd3c|{}|{}|{}",
+            c_str(q, "KUGOU_API_GUID"),
+            c_str(q, "KUGOU_API_MAC"),
+            c_str(q, "KUGOU_API_DEV"),
+            date_now
+        ));
+        let t1_src = {
+            let c = c_str(q, "t1");
+            if !c.is_empty() {
+                format!("{}|{}", c, date_now)
+            } else {
+                format!("|{}", date_now)
+            }
+        };
+        let t1 = lite_t1(&t1_src);
+        m.insert("t1".into(), json!(t1));
+        m.insert("t2".into(), json!(t2));
+    } else {
+        m.insert("t1".into(), json!(0));
+        m.insert("t2".into(), json!(0));
+    }
+    m.insert("t3".into(), json!(STANDARD_T3_PLACEHOLDER));
     m.insert("pk".into(), json!(pk));
     m.insert("params".into(), json!(encrypt_params.0));
     m.insert("userid".into(), json!(userid));
     m.insert("clienttime_ms".into(), json!(date_now));
-    m.insert("dev".into(), json!(c_str(q, "KUGOU_API_DEV")));
-    // 概念版官方登录体还会带 gitversion；补上与 kugou_sdk/官方一致的字段，
-    // 降低续期请求被上游按异常客户端拒绝（20018）的概率。
-    m.insert("gitversion".into(), json!("5f0b7c4"));
+    if identity == Platform::Lite {
+        m.insert("dev".into(), json!(c_str(q, "KUGOU_API_DEV")));
+        // 概念版官方登录体还会带 gitversion；补上与 kugou_sdk/官方一致的字段，
+        // 降低续期请求被上游按异常客户端拒绝（20018）的概率。
+        m.insert("gitversion".into(), json!("5f0b7c4"));
+    }
     (m, key)
 }
 
 /// login_token.js → /login/token（刷新登录）。
 pub fn handle_token(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
     let date_now = now_ms();
-    let (m, key) = build_token_refresh_body(q, date_now);
+    let (m, key) = build_token_refresh_body(q, date_now, ctx.identity);
     let mut res = forward(
         q, ctx, "POST", "/v5/login_by_token", Some("http://login.user.kugou.com"),
         None, Some(Value::Object(m)), "android", &[], false, false,
@@ -631,7 +701,7 @@ mod tests {
             "t_appid": "3116",
             "t_clientver": "10597",
         });
-        let p = build_kick_params(&q);
+        let p = build_kick_params(&q, Platform::Lite);
         assert_eq!(p["t_mid"], json!("TARGET_MID"));
         assert_eq!(p["t"], json!("1728000000000"));
         assert_eq!(p["t_appid"], json!("3116"));
@@ -649,7 +719,7 @@ mod tests {
         assert!(p.get("signature").is_none());
         // web 签名对完整参数集生效（与 JS signatureWebParams(dataMap) 一致），
         // 这里仅核对管线签名输入的确定性：同一 q 两次构建除 clienttime 外不变。
-        let p2 = build_kick_params(&q);
+        let p2 = build_kick_params(&q, Platform::Lite);
         assert_eq!(p["token"], p2["token"], "RSA 无填充是确定性的");
         assert_eq!(p["t_mid"], p2["t_mid"]);
     }
@@ -660,7 +730,7 @@ mod tests {
         let q = json!({
             "cookie": { "token": "tok123", "KUGOU_API_GUID": "guid-abc" },
         });
-        let p = build_kick_params(&q);
+        let p = build_kick_params(&q, Platform::Lite);
         // t_mid 兜底为本机 guid 原值（与旧实现一致）；mid 才是 guid 的 calculate_mid 派生
         assert_eq!(p["t_mid"], json!("guid-abc"));
         assert_eq!(p["mid"], json!(calculate_mid("guid-abc")));
@@ -690,6 +760,7 @@ fn merge_authorize_data(body: &mut Value, qrcode: &str, appid: &str, authorized:
 }
 
 pub fn handle_qr_authorize(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
+    let identity = ctx.identity;
     let qrcode = q_str(q, "qrcode", "");
     // 上游正则：^[\w-]+$
     if qrcode.is_empty()
@@ -726,7 +797,7 @@ pub fn handle_qr_authorize(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, Modul
     let request_appid = {
         let v = q_str(q, "appid", "");
         if v.is_empty() {
-            crate::config::APP_ID.to_string()
+            identity.appid().to_string()
         } else {
             v
         }
@@ -748,7 +819,7 @@ pub fn handle_qr_authorize(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, Modul
             .params(json!({
                 "appid": request_appid,
                 "srcappid": crate::concept::SRC_APPID,
-                "clientver": crate::config::CLIENT_VER,
+                "clientver": identity.clientver(),
             }))
             .string_body(body.clone())
             .encrypt_type("web")
@@ -811,7 +882,7 @@ mod token_refresh_body_tests {
                 "t1": "prev-t1-hex",
             },
         });
-        let (body, key) = build_token_refresh_body(&q, 1_700_000_000_000);
+        let (body, key) = build_token_refresh_body(&q, 1_700_000_000_000, Platform::Lite);
         // 上游 login_token.js 在固定 key/iv 时直接返回 hex 字符串；
         // 若误写成 {"str": hex} 对象，上游无法解密 p3，续期必回 20018。
         let p3 = body.get("p3").expect("p3 field");
@@ -845,5 +916,73 @@ mod token_refresh_body_tests {
         assert_eq!(body.get("userid"), Some(&json!("1744569597")));
         assert_eq!(body.get("dfid"), Some(&json!("device-dfid")));
         assert_eq!(body.get("clienttime_ms"), Some(&json!(1_700_000_000_000i64)));
+    }
+
+    #[test]
+    fn standard_token_refresh_uses_standard_cipher_zero_t_and_no_lite_fields() {
+        let q = json!({
+            "token": "0123456789abcdef0123456789abcdef",
+            "userid": "1744569597",
+            "cookie": {
+                "dfid": "device-dfid",
+                "KUGOU_API_GUID": "41c8f34a-4c62-e2be-f84f-4e8cbaca7098",
+                "KUGOU_API_MAC": "02:00:00:00:00:00",
+                "KUGOU_API_DEV": "2KBVPA2SJB",
+                "t1": "prev-t1-hex",
+            },
+        });
+        let (body, key) = build_token_refresh_body(&q, 1_700_000_000_000, Platform::Standard);
+        assert_eq!(body.get("t1"), Some(&json!(0)));
+        assert_eq!(body.get("t2"), Some(&json!(0)));
+        assert_eq!(body.get("t3"), Some(&json!(STANDARD_T3_PLACEHOLDER)));
+        assert!(body.get("dev").is_none(), "标准版续期不发送 lite dev 字段");
+        assert!(body.get("gitversion").is_none(), "标准版续期不发送 lite gitversion 字段");
+        // p3 必须用标准版固定 key/iv 加密，用 lite key 解不出来。
+        let p3 = body.get("p3").and_then(|v| v.as_str()).expect("p3 string");
+        let plain = crate::crypto::crypto_aes_decrypt(p3, STANDARD_T3_KEY, Some(STANDARD_T3_IV));
+        assert_eq!(plain["token"], "0123456789abcdef0123456789abcdef");
+        assert_eq!(plain["clienttime"], 1_700_000_000);
+        let lite_plain =
+            crate::crypto::crypto_aes_decrypt(p3, "c24f74ca2820225badc01946dba4fdf7", Some("adc01946dba4fdf7"));
+        assert_ne!(lite_plain["token"], json!("0123456789abcdef0123456789abcdef"));
+        // params 仍由临时 key 解出 {}，pk 存在。
+        let params = body.get("params").and_then(|v| v.as_str()).expect("params string");
+        assert_eq!(crate::crypto::crypto_aes_decrypt(params, &key, None), json!({}));
+        assert!(body.get("pk").and_then(|v| v.as_str()).is_some());
+        assert_eq!(body.get("userid"), Some(&json!("1744569597")));
+        assert_eq!(body.get("dfid"), Some(&json!("device-dfid")));
+    }
+}
+
+#[cfg(test)]
+mod identity_login_tests {
+    use super::*;
+
+    #[test]
+    fn qr_params_follow_identity() {
+        let q = json!({ "key": "qr-key", "cookie": { "KUGOU_API_DEV": "DEV1" } });
+        let lite_key = qr_key_params(&q, Platform::Lite);
+        let std_key = qr_key_params(&q, Platform::Standard);
+        assert!(lite_key["qrcode_txt"].as_str().unwrap().contains("appid=3116&"));
+        assert!(std_key["qrcode_txt"].as_str().unwrap().contains("appid=1005&"));
+        assert_eq!(std_key["appid"], json!(1001));
+
+        let lite_check = qr_check_params(&q, Platform::Lite);
+        let std_check = qr_check_params(&q, Platform::Standard);
+        assert_eq!(lite_check["appid"], json!(3116));
+        assert_eq!(std_check["appid"], json!(1005));
+        assert_eq!(std_check["dev"], json!("DEV1"));
+        assert_eq!(std_check["qrcode"], json!("qr-key"));
+    }
+
+    #[test]
+    fn standard_kick_params_use_standard_appid_clientver() {
+        let q = json!({
+            "cookie": { "token": "tok123", "userid": "42", "KUGOU_API_GUID": "guid-abc" },
+        });
+        let p = build_kick_params(&q, Platform::Standard);
+        assert_eq!(p["appid"], json!(1005));
+        assert_eq!(p["clientver"], json!(20489));
+        assert_eq!(p["srcappid"], json!(2919));
     }
 }

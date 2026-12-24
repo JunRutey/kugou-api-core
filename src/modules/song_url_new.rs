@@ -1,8 +1,8 @@
 //! song_url_new.js → /song/url/new（获取播放地址）。
 
 use crate::cache::now_epoch_secs;
-use crate::config::APP_ID;
 use crate::crypto::crypto_md5_str;
+use crate::identity::Platform;
 use crate::modules::quality::QUALITIES;
 use crate::modules::{c_str, param_or_cookie_str, q_cookie, q_truthy, q_str, Ctx};
 use crate::request::{ModuleResponse, RequestOptions};
@@ -11,7 +11,20 @@ use serde_json::{json, Map, Value};
 
 pub use crate::modules::quality::{apply_quality, quality_from_bitrate};
 
+/// `/v6/priv_url` 请求体 `tracker_param.key`。
+/// 注意：盐固定为 `185672dd...`（上游两版都用该串），随身份变化的是 appid。
+pub fn tracker_key(hash_key: &str, mid: &str, userid: i64, identity: Platform) -> String {
+    crypto_md5_str(&format!(
+        "{}185672dd44712f60bb1736df5a377e82{}{}{}",
+        hash_key,
+        identity.appid(),
+        mid,
+        userid
+    ))
+}
+
 pub fn handle(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
+    let identity = ctx.identity;
     // JS `params.quality || 128`：请求体里没有 quality 字段，这里取出来只用于
     // 从响应的 url 数组中挑出对应档位（见 apply_quality）。
     let quality = q_str(q, "quality", "128");
@@ -82,10 +95,7 @@ pub fn handle(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
             "all_m": 1,
             "auth": "",
             "is_free_part": if q_truthy(q, "free_part") { 1 } else { 0 },
-            "key": crypto_md5_str(&format!(
-                "{}185672dd44712f60bb1736df5a377e82{}{}{}",
-                hash_key, APP_ID, mid, userid
-            )),
+            "key": tracker_key(&hash_key, &mid, userid, identity),
             "module_id": 0,
             "need_climax": 1,
             "need_xcdn": 1,
@@ -104,12 +114,20 @@ pub fn handle(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
         m.insert("dfid".to_string(), json!(dfid.clone()));
     }
 
-    let opts = RequestOptions::new("/v6/priv_url")
-        .base_url("http://tracker.kugou.com")
+    // 标准版按上游 song_url_new.js 走 gateway.kugou.com + x-router: tracker.kugou.com；
+    // 概念版保留既有直连 tracker.kugou.com 的已验证路径。
+    let mut opts = RequestOptions::new("/v6/priv_url")
         .post("/v6/priv_url")
         .json_body(data_map)
         .encrypt_type("android")
-        .cookie(cookie);
+        .cookie(cookie)
+        .identity(identity);
+    opts = match identity {
+        Platform::Lite => opts.base_url("http://tracker.kugou.com"),
+        Platform::Standard => opts
+            .base_url("http://gateway.kugou.com")
+            .header("x-router", "tracker.kugou.com"),
+    };
     let mut res = ctx.send(&opts)?;
 
     if let Some(obj) = res.body.as_mut_json() {
@@ -146,3 +164,20 @@ pub fn handle(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
 
 // 音质挑选、真实档位与证据字段统一由 `crate::modules::quality` 实现；
 // 这里保留 re-export，兼容既有调用方与测试。
+
+#[cfg(test)]
+mod tests {
+    use super::tracker_key;
+    use crate::identity::Platform;
+
+    #[test]
+    fn tracker_key_uses_identity_appid() {
+        let lite = tracker_key("abc", "mid1", 42, Platform::Lite);
+        let standard = tracker_key("abc", "mid1", 42, Platform::Standard);
+        assert_ne!(lite, standard, "标准版 appid=1005 必须参与 key 计算");
+        let expected = crate::crypto::crypto_md5_str(&format!(
+            "abc185672dd44712f60bb1736df5a377e821005mid142"
+        ));
+        assert_eq!(standard, expected);
+    }
+}
