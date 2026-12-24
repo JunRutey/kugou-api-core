@@ -6,6 +6,17 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Target release tag for prebuilt md3Music host libraries (e.g. v0.3.0). Kernel source is checked out at this tag.'
+        required: false
+        type: string
+        default: ''
+      md3music_ref:
+        description: 'JunRutey/md3Music ref providing the thin host bridge (kugou_api_server/host)'
+        required: false
+        type: string
+        default: 'rust-local-force'
 
 permissions:
   contents: write
@@ -84,7 +95,123 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          gh release create "$TAG" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "kugou-api-core $TAG" \
-            --generate-notes
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "kugou-api-core $TAG" \
+              --generate-notes
+          fi
+
+  # 供下游 md3Music 直接打包的预编译宿主动态库（薄 host 桥接层 + 本版本内核）。
+  # md3Music 各构建工作流只需下载这些资产并校验 SHA256，不再每次交叉编译 Rust。
+  host-libs:
+    name: Prebuilt host library (${{ matrix.out_file }})
+    needs: release
+    if: ${{ always() && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')) && (needs.release.result == 'success' || needs.release.result == 'skipped') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: aarch64-linux-android
+            clang: aarch64-linux-android21-clang
+            lib_file: libkugou_server.so
+            out_file: libkugou_server-android-arm64-v8a.so
+          - os: ubuntu-latest
+            target: armv7-linux-androideabi
+            clang: armv7a-linux-androideabi21-clang
+            lib_file: libkugou_server.so
+            out_file: libkugou_server-android-armeabi-v7a.so
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            clang: ''
+            lib_file: kugou_server.dll
+            out_file: kugou_server-windows-x86_64.dll
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      # 目录布局必须满足 host/Cargo.toml 的 ../../../kugou-api-core 相对路径：
+      # $GITHUB_WORKSPACE/md3Music/kugou_api_server/host -> $GITHUB_WORKSPACE/kugou-api-core
+      - name: Checkout kernel at release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          path: kugou-api-core
+
+      - name: Checkout md3Music host bridge
+        uses: actions/checkout@v4
+        with:
+          repository: JunRutey/md3Music
+          ref: ${{ inputs.md3music_ref || 'rust-local-force' }}
+          path: md3Music
+
+      - name: Set up Android SDK & NDK
+        if: runner.os == 'Linux'
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android NDK
+        if: runner.os == 'Linux'
+        run: sdkmanager --install "ndk;28.2.13676358"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-host-libs-${{ matrix.target }}-${{ hashFiles('kugou-api-core/Cargo.lock', 'md3Music/kugou_api_server/host/Cargo.lock') }}
+          restore-keys: |
+            cargo-host-libs-${{ matrix.target }}-
+
+      - name: Build host library (Android)
+        if: runner.os == 'Linux'
+        working-directory: md3Music/kugou_api_server/host
+        env:
+          TARGET: ${{ matrix.target }}
+          CLANG: ${{ matrix.clang }}
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          NDK="$SDK_ROOT/ndk/28.2.13676358"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$BIN/$CLANG"
+          lc="${TARGET//-/_}"
+          uc="$(echo "$lc" | tr '[:lower:]' '[:upper:]')"
+          export "CC_${lc}=$BIN/$CLANG"
+          export "AR_${lc}=$BIN/llvm-ar"
+          export "CARGO_TARGET_${uc}_LINKER=$BIN/$CLANG"
+          cargo build --release --target "$TARGET" --locked
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "target/$TARGET/release/${{ matrix.lib_file }}" "$GITHUB_WORKSPACE/dist/${{ matrix.out_file }}"
+
+      - name: Build host library (Windows)
+        if: runner.os == 'Windows'
+        working-directory: md3Music/kugou_api_server/host
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --target ${{ matrix.target }} --locked
+          New-Item -ItemType Directory -Force "$env:GITHUB_WORKSPACE\dist" | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.lib_file }}" "$env:GITHUB_WORKSPACE\dist\${{ matrix.out_file }}" -Force
+
+      - name: Checksum and upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          OUT_FILE: ${{ matrix.out_file }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum "$OUT_FILE" > "$OUT_FILE.sha256"
+          cat "$OUT_FILE.sha256"
+          gh release upload "$RELEASE_TAG" "$OUT_FILE" "$OUT_FILE.sha256" --repo "$GITHUB_REPOSITORY" --clobber
