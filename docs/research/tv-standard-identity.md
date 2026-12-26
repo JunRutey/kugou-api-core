@@ -214,3 +214,16 @@
 - **未验证**：标准版官方 `t1/t2` 的具体取值与 `LiteAesOnStandard` 是否被标准版服务端接受；`kugou_sdk` 对此仅标注为实验性。
 - **未验证**：`r_register_dev` 的 `/risk/v2` 与 `/risk/v3` 哪个是当前标准版客户端实际使用（不同上游版本不同）；本仓库现有 `register_dev` 走哪个版本需以实现为准。
 - **未验证**：`vip_type` 数值枚举（普通 VIP / 概念版 VIP / tvip / suvip）与标准版登录响应中的真实值；不要硬编码猜测值。
+
+---
+
+## 补记（2026-12-26）：官方 TV APK 逆向已获得确凿 TV 身份
+
+本文件第 0/3 节原先“公开渠道未找到官方 TV 版 appid/clientver”的结论仅针对当时的公开 GitHub/crates 二手资料。2026-12-26 对官方安装包 `KugouTV_v2.1.2_203215_5384e3f2.apk`（包名 `com.kugou.android.tv`）直接做静态逆向，已确认：
+
+- TV 独立身份：`platId`/`appid = 3447`，appkey（Android 签名盐）`= OPoQsVpTBiV9mNVzc5hr5irB6hQNOd2s`，带 TV 自己的 RSA 公钥。
+- `clientver`：`versionCode = 10300`；文件名中的 `203215` 是官网渠道 `BUILD_PID` 而非版本号。`SystemUtils.getVersionCode` → `channel/strategy/a.n0` → `v0/a.n0`（仅当 `versionCode >= 4_000_000` 时减 4,000,000）→ 官网包原样使用 `10300`。
+- TV 签名 `utils/z3.d`：`MD5(salt + 排序后 k=v（无 &） + salt + post_body)` —— 注意 **`post_body` 拼在尾部盐之后**，与 Player 手机版 `MD5(salt + kv + body + salt)` 不同。
+- TV 网络层大量使用动态代理接口 + 配置化 URL（如 `/v2/displaycar/songurl` 直接返回多音质 `songUrl`/`songUrlSq` 等），并内嵌 `com.tencent.karaoketv` 与 `api.kg.qq.com/api/v2/anony_login`。
+
+因此 TV `3447` 与标准版手机版 `1005` 是两套完全独立的客户端身份，不能混入 standard Profile。完整证据、Player 22.0.0 对照及内核改动见 [Player 22.0.0 / TV 2.1.2 工作链路逆向报告](kugou-apk-v22-tv-chain-analysis.md)。

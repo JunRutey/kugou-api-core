@@ -160,6 +160,7 @@ pub fn register(routes: &mut Vec<(&'static str, ModuleFn)>) {
     routes.push(("/user/batch/union/vipinfo/v1", user::handle_batch_union_vipinfo_v1));
     routes.push(("/user/batch/union/vipinfo", user::handle_batch_union_vipinfo));
     routes.push(("/user/vip/detail", user::handle_vip_detail));
+    routes.push(("/user/info", user::handle_user_info));
     routes.push(("/user/playlist", user::handle_playlist));
     routes.push(("/user/purchased/songs", user::handle_purchased_songs));
     routes.push(("/user/purchased/albums", user::handle_purchased_albums));

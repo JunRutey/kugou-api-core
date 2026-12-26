@@ -82,3 +82,23 @@ fn dual_identity_selection_and_concept_gate() {
 
     kugou_api_core::server::stop();
 }
+
+#[test]
+fn user_vip_and_info_routes_registered_without_shadowing() {
+    let mut routes: Vec<(&'static str, kugou_api_core::modules::ModuleFn)> = Vec::new();
+    kugou_api_core::modules::register(&mut routes);
+
+    let prefix_match = |route: &str, path: &str| -> bool {
+        path == route
+            || (path.len() > route.len()
+                && path.starts_with(route)
+                && path.as_bytes().get(route.len()) == Some(&b'/'))
+    };
+    for path in ["/user/vip/detail", "/user/info"] {
+        let first = routes
+            .iter()
+            .find(|(route, _)| prefix_match(route, path))
+            .map(|(route, _)| *route);
+        assert_eq!(first, Some(path), "{path} 必须注册且不被其它路由抢先命中");
+    }
+}

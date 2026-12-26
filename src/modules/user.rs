@@ -1,5 +1,5 @@
 //! user 系列：cloud / cloud_url / detail / follow / follow_message /
-//! grade_info / history / listen / playlist / video_collect / video_love / vip_detail
+//! grade_info / history / listen / playlist / video_collect / video_love / vip_detail / info
 //! 对应 JS module/user*.js
 
 use crate::cache::now_epoch_secs;
@@ -1356,12 +1356,467 @@ pub fn handle_video_love(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleR
     )
 }
 
+/// 联合 VIP 主查询参数（仅概念版 lite 主链路使用）：固定 `busi_type=concept`。
+fn union_vip_params(q: &Value, identity: Platform) -> Value {
+    let busi_type = match identity {
+        Platform::Lite => "concept".to_string(),
+        Platform::Standard => q_str(q, "busi_type", "concept"),
+    };
+    json!({ "busi_type": busi_type })
+}
+
+fn union_vip_options(q: &Value, ctx: &Ctx) -> RequestOptions {
+    RequestOptions::new("/v1/get_union_vip")
+        .get("/v1/get_union_vip")
+        .base_url("https://kugouvip.kugou.com")
+        .params(union_vip_params(q, ctx.identity))
+        .encrypt_type("android")
+        .cookie(q_cookie(q))
+        .identity(ctx.identity)
+}
+
+/// 标准版官方 VIP 查询参数（Player 22.0.0 `useraccount/protocol/m$b` V3/V2 GET 分支实证）。
+///
+/// - `clientappid` 复用 `appid`（1005）；`clienttoken` 取 token；`kugouid` 为账号 ID；
+/// - `infotype` 默认取官方 `f0.b = 1`（允许调用方显式传 `infotype` 覆盖）；
+/// - `level_flag/tone_flag/tone_packet/nameplate_flag/fancy_flag` 官方 V3/V2 分支均为 1。
+/// 签名由请求层 `create_request` 按 `ctx.identity`（标准版盐 `OIlwieks...`）统一计算，
+/// 拼入最终发送的全部 query 参数，与官方 `ParamGenerator.C0("", "")` 一致。
+fn standard_vip_query_params(q: &Value, identity: Platform) -> Value {
+    let userid: i64 = param_or_cookie_str(q, "userid", "0").trim().parse::<i64>().unwrap_or(0);
+    let token = param_or_cookie_str(q, "token", "");
+    json!({
+        "kugouid": userid,
+        "clientappid": identity.appid_num(),
+        "clienttoken": token,
+        "clientver": identity.clientver_num(),
+        "infotype": q_num(q, "infotype", 1),
+        "level_flag": 1,
+        "tone_flag": 1,
+        "tone_packet": 1,
+        "nameplate_flag": 1,
+        "fancy_flag": 1,
+    })
+}
+
+/// 标准版官方主用 VIP V3 查询：`GET https://gateway.kugou.com/vipos/v1/vip_info/detail/query`。
+/// 依据 Player 22.0.0 配置 `listen.vip.user.vipinfo_v3`（`VipConfigKeys.vz1`）与 `m$b.getUrl()`；
+/// 默认灰度 `listen.switchparam.vip_config` 未含 `disableUseVipInfoV3`，故官方默认启用 V3。
+fn standard_vip_v3_options(q: &Value, ctx: &Ctx) -> RequestOptions {
+    RequestOptions::new("/vipos/v1/vip_info/detail/query")
+        .get("/vipos/v1/vip_info/detail/query")
+        .base_url("https://gateway.kugou.com")
+        .params(standard_vip_query_params(q, ctx.identity))
+        .encrypt_type("android")
+        .cookie(q_cookie(q))
+        .header("KG-TID", "524")
+        .identity(ctx.identity)
+}
+
+/// 标准版官方 VIP V2 后备：`GET https://gateway.kugou.com/vip/user/vipinfoV2`。
+/// 依据 Player 22.0.0 `CommonConfigKeys.w21`（`listen.vip8.user.vipinfo_v2` 默认值）。
+fn standard_vip_v2_options(q: &Value, ctx: &Ctx) -> RequestOptions {
+    RequestOptions::new("/vip/user/vipinfoV2")
+        .get("/vip/user/vipinfoV2")
+        .base_url("https://gateway.kugou.com")
+        .params(standard_vip_query_params(q, ctx.identity))
+        .encrypt_type("android")
+        .cookie(q_cookie(q))
+        .header("KG-TID", "524")
+        .identity(ctx.identity)
+}
+
 /// user_vip_detail.js → /user/vip/detail（联合 VIP 信息）。
+///
+/// 内部主查询链路按身份分流（静态逆向 Player 22.0.0 后修正）：
+/// - `lite`：保持 `GET https://kugouvip.kugou.com/v1/get_union_vip?busi_type=concept` 不变。
+/// - `standard`：官方 App 22.0.0 全包无 `get_union_vip`/`concept` 调用，主链路改为官方默认的
+///   `vipos/v1/vip_info/detail/query`（V3），V3 返回非成功对象时再用 `vip/user/vipinfoV2`（V2）
+///   作为主响应数据源；若 `svip_level`/`svip_score` 仍缺失或为 0，依次用 `/v3/get_my_info`
+///   （`/user/detail`）与 `/v2/get_my_userinfo`（`/user/info`）补齐 summary（不改写原始字段）。
+///
+/// 原始上游字段（含 `vip_type`/`user_type`/`svip_level`/`svip_score`/`busi_vip[]`/`su_vip_*`）
+/// 全部原样保留，不伪造 `vip_level`；仅在 `data.membership_summary` 注入按 `ctx.identity`
+/// 计算的规范化块。summary 的字段读取兼容 `data` 顶层与 `data.vipinfo` 嵌套对象。
 pub fn handle_vip_detail(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
+    vip_detail_core(ctx, |kind| match kind {
+        VipUpstream::UnionVip => ctx.send(&union_vip_options(q, ctx)),
+        VipUpstream::StandardVipV3 => ctx.send(&standard_vip_v3_options(q, ctx)),
+        VipUpstream::StandardVipV2 => ctx.send(&standard_vip_v2_options(q, ctx)),
+        VipUpstream::UserDetail => handle_detail(q, ctx),
+        VipUpstream::UserInfo => handle_user_info(q, ctx),
+    })
+}
+
+/// 标准版官方 `get_my_userinfo` V2 请求（Player 22.0.0 `GetUserInfoProtocol` 实证）。
+///
+/// - `POST https://relationuser.kugou.com/v2/get_my_userinfo`（配置 `r21` =
+///   `listen.relation.url.get_my_userinfo_v2` 默认 HTTPS 域名；硬编码 fallback 为
+///   `http://relation.user.kugou.com/v2/get_my_userinfo`）；
+/// - query：`W()` 基础参数（`clienttime` **秒**、`mid`、`dfid`、`uuid`、`appid`、`clientver`）+
+///   `plat=1` + `signature = MD5(appkey + sorted_kv(query) + bodyJson + appkey)`（由请求层统一计算）；
+/// - body（`application/json`）：`{"userid": <long>, "p": rsaUpper({"clienttime": ct秒, "token"}), "source": 0}`，
+///   其中 `p` 内 `clienttime` 与 query 的 `clienttime` 使用同一个秒级时间戳（`r5.j1(query.clienttime)`）。
+pub fn user_info_standard_v2_options(q: &Value, ctx: &Ctx) -> RequestOptions {
+    let token = param_or_cookie_str(q, "token", "");
+    let userid: i64 = param_or_cookie_str(q, "userid", "0").trim().parse::<i64>().unwrap_or(0);
+    let clienttime = now_secs();
+    let p = rsa_pk_upper(&json!({ "clienttime": clienttime, "token": token }), ctx.identity);
+    let mut params = json!({
+        "plat": 1,
+        "clienttime": clienttime,
+    });
+    let uuid = q_str(q, "uuid", "");
+    if !uuid.is_empty() {
+        params["uuid"] = json!(uuid);
+    }
+    let dm = json!({
+        "userid": userid,
+        "p": p,
+        "source": 0,
+    });
+    RequestOptions::new("/v2/get_my_userinfo")
+        .post("/v2/get_my_userinfo")
+        .base_url("https://relationuser.kugou.com")
+        .params(params)
+        .json_body(dm)
+        .encrypt_type("android")
+        .cookie(q_cookie(q))
+        .identity(ctx.identity)
+}
+
+/// 获取当前账号详细信息（含 `svip_level`/`svip_score`）→ /user/info。
+///
+/// - `standard`：走官方 Player 22.0.0 `GetUserInfoProtocol` 默认的
+///   `POST https://relationuser.kugou.com/v2/get_my_userinfo`（query 带 `plat=1` 和基于 body 的
+///   Android 签名，body 仅 `userid`/`p`/`source=0`，`p` 用与 query 一致的秒级 `clienttime`）。
+/// - `lite`：保持上游 MakcRe/KuGouMusicApi `module/user_info.js`（PR #252）原行为不变：
+///   `POST http://relation.user.kugou.com/v1/get_my_userinfo`，`p` 为
+///   RSA `{clienttime(ms), token}` 大写 hex，`key = signParamsKey(clienttime)`。
+pub fn handle_user_info(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
+    if ctx.identity == Platform::Standard {
+        return ctx.send(&user_info_standard_v2_options(q, ctx));
+    }
+    let token = param_or_cookie_str(q, "token", "");
+    let userid: i64 = param_or_cookie_str(q, "userid", "0").trim().parse::<i64>().unwrap_or(0);
+    let clienttime = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_else(|_| now_secs() * 1000);
+    let mid = {
+        let m = q_str(q, "mid", "");
+        if !m.is_empty() {
+            m
+        } else {
+            let cm = c_str(q, "mid");
+            if !cm.is_empty() { cm } else { c_str(q, "KUGOU_API_MID") }
+        }
+    };
+    let p = rsa_pk_upper(&json!({ "clienttime": clienttime, "token": token }), ctx.identity);
+    let key = sign_params_key_for(ctx.identity, &clienttime.to_string(), "", "");
+    let dm = json!({
+        "p": p,
+        "appid": ctx.identity.appid(),
+        "mid": mid,
+        "clientver": ctx.identity.clientver(),
+        "source": 0,
+        "clienttime": clienttime,
+        "uuid": "-",
+        "userid": userid,
+        "key": key,
+    });
     forward(
-        q, ctx, "GET", "/v1/get_union_vip", Some("https://kugouvip.kugou.com"),
-        Some(json!({ "busi_type": "concept" })), None, "android", &[], false, false,
+        q, ctx, "POST", "/v1/get_my_userinfo", Some("http://relation.user.kugou.com"),
+        None, Some(dm), "android", &[("Host", "relation.user.kugou.com")], false, false,
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VipUpstream {
+    /// 概念版 lite 联合会员查询 `/v1/get_union_vip?busi_type=concept`。
+    UnionVip,
+    /// 标准版官方主用 `/vipos/v1/vip_info/detail/query`。
+    StandardVipV3,
+    /// 标准版官方 V2 主链路回退 `/vip/user/vipinfoV2`。
+    StandardVipV2,
+    UserDetail,
+    UserInfo,
+}
+
+fn vip_int(v: &Value, key: &str) -> Option<i64> {
+    match v.get(key) {
+        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok())),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn vip_positive_int(v: &Value, key: &str) -> Option<i64> {
+    vip_int(v, key).filter(|n| *n > 0)
+}
+
+fn vip_upstream_ok(body: &Value) -> bool {
+    match body.get("status") {
+        None | Some(Value::Null) => true,
+        _ => vip_int(body, "status") == Some(1),
+    }
+}
+
+/// 从上游响应中提取可用于后备计算的 `data` 对象；失败或非成功业务码返回 None。
+fn vip_fallback_data(res: Result<ModuleResponse, ModuleResponse>) -> Option<Value> {
+    let res = res.ok()?;
+    if res.status != 200 {
+        return None;
+    }
+    let body = res.body.to_json();
+    if !vip_upstream_ok(&body) {
+        return None;
+    }
+    body.get("data").filter(|d| d.is_object()).cloned()
+}
+
+struct EffectiveVipFields {
+    user_type: Option<i64>,
+    vip_type: Option<i64>,
+    m_type: Option<i64>,
+    is_vip: Option<i64>,
+    svip_level: Option<i64>,
+    svip_score: Option<i64>,
+    /// 命中 `svip_level` 的完整来源字段路径（如 `svip_level`、`vipinfo.svip_level`、`user_detail.svip_level`）。
+    level_source: Option<String>,
+    concept_svip: bool,
+    concept_tvip: bool,
+}
+
+fn concept_product_active(primary: &Value, product: &str) -> bool {
+    primary
+        .get("busi_vip")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items.iter().any(|p| {
+                p.get("product_type").and_then(Value::as_str) == Some(product)
+                    && vip_int(p, "is_vip") == Some(1)
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// 官方 Player 22.0.0 解析器存在两种结构：
+/// - `m$c`/`t$b`（`vip_info/detail/query` 与 `/v3/get_my_info`）经 `gr3/m0.e0` 直接从 `data` 读
+///   `svip_level`/`svip_score` 和 `user_type`；
+/// - `g0`/`LoginHistoryUserManager` 从 `data.vipinfo` 读 `user_type`/`vip_type`，部分登录/资料接口
+///   `vipinfo` 内也嵌套 `svip_level`/`svip_score`。
+/// 因此每个来源按 `对象本身 -> 对象.vipinfo` 顺序查找（顶层优先，嵌套补充）。
+fn positive_field_in(d: &Value, key: &str) -> Option<i64> {
+    vip_positive_int(d, key).or_else(|| d.get("vipinfo").and_then(|v| vip_positive_int(v, key)))
+}
+
+fn effective_vip_fields(
+    primary: &Value,
+    fallbacks: &[(&'static str, Value)],
+) -> EffectiveVipFields {
+    // (level_source 前缀, JSON 对象引用)
+    let mut sources: Vec<(String, &Value)> = vec![(String::new(), primary)];
+    if let Some(v) = primary.get("vipinfo").filter(|v| v.is_object()) {
+        sources.push(("vipinfo.".to_string(), v));
+    }
+    for (label, data) in fallbacks {
+        sources.push((format!("{label}."), data));
+        if let Some(v) = data.get("vipinfo").filter(|v| v.is_object()) {
+            sources.push((format!("{label}.vipinfo."), v));
+        }
+    }
+    let first_nonzero = |key: &str| -> Option<i64> {
+        sources
+            .iter()
+            .filter_map(|(_, d)| vip_int(d, key))
+            .find(|v| *v != 0)
+            .or_else(|| sources.iter().filter_map(|(_, d)| vip_int(d, key)).next())
+    };
+    let level_hit = sources
+        .iter()
+        .find_map(|(prefix, d)| vip_positive_int(d, "svip_level").map(|lv| (lv, prefix.clone())));
+    let (svip_level, level_source) = match level_hit {
+        Some((lv, prefix)) => (Some(lv), Some(format!("{prefix}svip_level"))),
+        None => (None, None),
+    };
+    EffectiveVipFields {
+        user_type: first_nonzero("user_type"),
+        vip_type: first_nonzero("vip_type"),
+        m_type: first_nonzero("m_type"),
+        is_vip: first_nonzero("is_vip"),
+        svip_level,
+        svip_score: sources.iter().find_map(|(_, d)| vip_positive_int(d, "svip_score")),
+        level_source,
+        concept_svip: concept_product_active(primary, "svip"),
+        concept_tvip: concept_product_active(primary, "tvip"),
+    }
+}
+
+/// 构造规范化会员摘要。只输出语义数据，不输出 “VIP N” 展示文案：
+/// - `vip_type` 是类型码而非等级（`vip_type=6` 为超级 VIP 类型码，绝不作为 level=6）；
+/// - 超级 VIP（`suvip`）：官方 `user_type & 16 != 0`（`b2.h`/`b2.m`，日志标记 `superSVIP`，
+///   官方 V22 角标绘制为皇冠 `SVIP` + `svip_level`）或 `vip_type == 6`（`gn5/o.e` 单独判定的类型码）；
+/// - 普通会员（`vip`）：`vip_type in 1..=4`（`gn5/o.d`/`gn5/n.b` 普通 VIP 分支，**不含 `vip_type=5`**
+///   ——官方 `gn5/o.f` 与 `vh3/a` 均排除 5），或 `m_type in 1..=4`，或 `is_vip == 1`，
+///   或 `user_type & 8 != 0`（`b2.f` sVIP）；概念版额外允许 `busi_vip` 的 concept svip/tvip；
+/// - 标准版不用概念版 `busi_vip[]` 判定主站会员状态；
+/// - `level` 仅取正数 `svip_level`（非会员、0 或缺失时为 null，`level_source` 同步为 null）；
+/// - `growth_score` 仅取正数 `svip_score`，缺失或为 0 时为 null。
+fn build_membership_summary(
+    identity: Platform,
+    primary: &Value,
+    fallbacks: &[(&'static str, Value)],
+) -> Value {
+    let f = effective_vip_fields(primary, fallbacks);
+    let super_flag = f.user_type.map(|u| u >= 0 && (u & 16) != 0).unwrap_or(false);
+    let suvip = super_flag || f.vip_type == Some(6);
+    let regular_vip = f.vip_type.map(|t| (1..=4).contains(&t)).unwrap_or(false)
+        || f.m_type.map(|t| (1..=4).contains(&t)).unwrap_or(false)
+        || f.is_vip == Some(1)
+        || f.user_type.map(|u| u >= 0 && (u & 8) != 0).unwrap_or(false);
+
+    let (is_member, member_type) = match identity {
+        Platform::Standard => {
+            if suvip {
+                (true, "suvip")
+            } else if regular_vip {
+                (true, "vip")
+            } else {
+                // standard 不用 busi_vip[]（concept tvip/svip）判定主站会员状态
+                (false, "none")
+            }
+        }
+        Platform::Lite => {
+            if suvip {
+                (true, "suvip")
+            } else if regular_vip || f.concept_svip || f.concept_tvip {
+                (true, "vip")
+            } else {
+                (false, "none")
+            }
+        }
+    };
+
+    let (level, level_source) = match (is_member, f.svip_level, f.level_source) {
+        (true, Some(lv), Some(src)) if lv > 0 => (json!(lv), json!(src)),
+        _ => (Value::Null, Value::Null),
+    };
+    let growth_score = f.svip_score.map(|s| json!(s)).unwrap_or(Value::Null);
+
+    json!({
+        "identity": identity.as_str(),
+        "is_member": is_member,
+        "member_type": member_type,
+        "level": level,
+        "growth_score": growth_score,
+        "level_source": level_source,
+    })
+}
+
+/// 主查询响应是否可作为标准版 VIP 数据对象：HTTP 200、业务 `status` 成功且 `data` 为 JSON 对象。
+/// 跨主响应、`vipinfo` 嵌套与后备数据源查找 `vip_assets_expand_info`（官方 `SVIPAssetsExtInfo` 来源）。
+/// 返回值保留原始形态（JSON 对象或 JSON 字符串均可由 `quality::parse_user_right_type` 解析）。
+fn vip_assets_expand_in(primary: &Value, fallbacks: &[(&'static str, Value)]) -> Option<Value> {
+    let mut sources: Vec<&Value> = vec![primary];
+    if let Some(v) = primary.get("vipinfo").filter(|v| v.is_object()) {
+        sources.push(v);
+    }
+    for (_, data) in fallbacks {
+        sources.push(data);
+        if let Some(v) = data.get("vipinfo").filter(|v| v.is_object()) {
+            sources.push(v);
+        }
+    }
+    for src in sources {
+        if let Some(v) = src.get("vip_assets_expand_info") {
+            if v.is_object() || v.is_string() {
+                return Some(v.clone());
+            }
+        }
+    }
+    None
+}
+
+fn primary_usable(r: &ModuleResponse) -> bool {
+    if r.status != 200 {
+        return false;
+    }
+    let b = r.body.to_json();
+    vip_upstream_ok(&b) && b.get("data").map(Value::is_object).unwrap_or(false)
+}
+
+fn vip_detail_core<F>(ctx: &Ctx, mut fetch: F) -> Result<ModuleResponse, ModuleResponse>
+where
+    F: FnMut(VipUpstream) -> Result<ModuleResponse, ModuleResponse>,
+{
+    let primary_kind = match ctx.identity {
+        Platform::Lite => VipUpstream::UnionVip,
+        Platform::Standard => VipUpstream::StandardVipV3,
+    };
+    let mut primary = fetch(primary_kind)?;
+
+    // 标准版：官方 V3 主查询若网络/业务失败或未给出 data 对象，先回退官方 V2 `vipinfoV2` 作为主响应，
+    // 避免把概念版联合会员或空错误对象当成标准版会员结果。V2 也不可用时保留 V3 原始响应。
+    if ctx.identity == Platform::Standard && !primary_usable(&primary) {
+        if let Ok(v2) = fetch(VipUpstream::StandardVipV2) {
+            if primary_usable(&v2) {
+                primary = v2;
+            }
+        }
+    }
+
+    let mut body = primary.body.to_json();
+    if !body.get("data").map(Value::is_object).unwrap_or(false) {
+        return Ok(primary);
+    }
+
+    let mut fallbacks: Vec<(&'static str, Value)> = Vec::new();
+    if ctx.identity == Platform::Standard && vip_upstream_ok(&body) {
+        let need_fallback = {
+            let d = body.get("data").unwrap();
+            positive_field_in(d, "svip_level").is_none() || positive_field_in(d, "svip_score").is_none()
+        };
+        if need_fallback {
+            if let Some(d) = vip_fallback_data(fetch(VipUpstream::UserDetail)) {
+                fallbacks.push(("user_detail", d));
+            }
+            let still_missing_level = {
+                let merged: Vec<&Value> = fallbacks.iter().map(|(_, d)| d).collect();
+                positive_field_in(body.get("data").unwrap(), "svip_level").is_none()
+                    && !merged.iter().any(|d| positive_field_in(d, "svip_level").is_some())
+            };
+            if still_missing_level {
+                if let Some(d) = vip_fallback_data(fetch(VipUpstream::UserInfo)) {
+                    fallbacks.push(("user_info", d));
+                }
+            }
+        }
+    }
+
+    let summary = build_membership_summary(ctx.identity, body.get("data").unwrap(), &fallbacks);
+    // 标准版专用：基于官方 Player QualityFeeUtils.B/D 的音质权益矩阵提示（与 6 字段
+    // membership_summary 平级，绝不修改其固定字段契约；概念版账号体系不同不注入）。
+    let quality_rights = if ctx.identity == Platform::Standard {
+        let f = effective_vip_fields(body.get("data").unwrap(), &fallbacks);
+        let vip_assets = vip_assets_expand_in(body.get("data").unwrap(), &fallbacks);
+        Some(crate::modules::quality::vip_quality_rights(
+            f.user_type,
+            f.vip_type,
+            f.m_type,
+            vip_assets.as_ref(),
+        ))
+    } else {
+        None
+    };
+    if let Some(Value::Object(map)) = body.get_mut("data") {
+        map.insert("membership_summary".to_string(), summary);
+        if let Some(qr) = quality_rights {
+            map.insert("quality_rights".to_string(), qr);
+        }
+    }
+    primary.body.set_json(body);
+    Ok(primary)
 }
 
 /// user_grade_info.js → /user/grade/info（听歌等级信息查询与听歌时长上报，v2/lite 协议）。
@@ -1755,4 +2210,774 @@ pub fn handle_batch_union_vipinfo_v1(q: &Value, ctx: &Ctx) -> Result<ModuleRespo
             ("KG-FAKE", &kugouid),
         ],
     )
+}
+
+#[cfg(test)]
+mod vip_detail_tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const STANDARD_FIXTURE: &str =
+        include_str!("../../tests/fixtures/user_vip_detail_standard_suvip3_sample.json");
+    const LITE_FIXTURE: &str =
+        include_str!("../../tests/fixtures/user_vip_detail_lite_concept_sample.json");
+    const V3_STANDARD_FIXTURE: &str =
+        include_str!("../../tests/fixtures/vip_info_detail_v3_standard_sample.json");
+
+    fn ok_module(v: Value) -> Result<ModuleResponse, ModuleResponse> {
+        Ok(ModuleResponse {
+            status: 200,
+            body: BodyValue::Json(v),
+            cookie: Vec::new(),
+            headers: HashMap::new(),
+        })
+    }
+
+    fn ctx_for(identity: Platform) -> Ctx {
+        Ctx {
+            ip: String::new(),
+            body_bytes: None,
+            identity,
+        }
+    }
+
+    fn sample_q() -> Value {
+        // 测试凭证为虚构占位串，断言响应绝不回显该值
+        json!({
+            "cookie": {
+                "token": "SECRET_TOKEN_VALUE",
+                "vip_token": "SECRET_VIP_TOKEN_VALUE",
+                "userid": "10000001",
+            }
+        })
+    }
+
+    fn data_without_summary(mut body: Value) -> Value {
+        if let Some(map) = body.get_mut("data").and_then(Value::as_object_mut) {
+            map.remove("membership_summary");
+            map.remove("quality_rights");
+        }
+        body.get("data").cloned().unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn standard_suvip3_primary_summary_and_raw_fields_preserved() {
+        let fixture: Value = serde_json::from_str(STANDARD_FIXTURE).unwrap();
+        let fixture_in = fixture.clone();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls_in = Rc::clone(&calls);
+        let ctx = ctx_for(Platform::Standard);
+        let res = vip_detail_core(&ctx, move |kind| {
+            calls_in.borrow_mut().push(kind);
+            assert_eq!(kind, VipUpstream::StandardVipV3, "svip_level/score 已有效时不应触发后备");
+            ok_module(fixture_in.clone())
+        })
+        .unwrap();
+
+        let body = res.body.to_json();
+        let s = &body["data"]["membership_summary"];
+        assert_eq!(s["identity"], "standard");
+        assert_eq!(s["is_member"], true);
+        assert_eq!(s["member_type"], "suvip");
+        assert_eq!(s["level"], 3);
+        assert_eq!(s["growth_score"], 2345);
+        assert_eq!(s["level_source"], "svip_level");
+        assert_eq!(s.as_object().unwrap().len(), 6, "summary 契约字段固定为 6 个");
+        assert_eq!(calls.borrow().as_slice(), &[VipUpstream::StandardVipV3]);
+
+        // 原始字段逐字节保留，vip_type 不被当作 level，也不伪造 vip_level
+        let raw_expected = fixture["data"].clone();
+        assert_eq!(data_without_summary(body.clone()), raw_expected);
+        assert_eq!(body["data"]["vip_type"], 6);
+        assert!(body["data"].get("vip_level").is_none());
+        assert!(body["data"]["su_vip_begin_time"].is_string());
+        assert!(body["data"]["busi_vip"].is_array());
+        let text = crate::util::json_stringify(&body);
+        assert!(!text.contains("SECRET_TOKEN_VALUE"));
+        assert!(!text.contains("SECRET_VIP_TOKEN_VALUE"));
+        assert!(!crate::util::json_stringify(s).contains("VIP "));
+    }
+
+    #[test]
+    fn standard_vip_type_6_alone_without_user_type_bit_is_suvip() {
+        let primary = json!({
+            "vip_type": 6, "user_type": 0, "svip_level": 3, "svip_score": 99, "busi_vip": []
+        });
+        let s = build_membership_summary(Platform::Standard, &primary, &[]);
+        assert_eq!(s["member_type"], "suvip");
+        assert_eq!(s["is_member"], true);
+        assert_eq!(s["level"], 3);
+        assert_eq!(s["growth_score"], 99);
+    }
+
+    #[test]
+    fn non_member_or_zero_level_never_outputs_fake_level() {
+        // 非会员：主查询与所有后备均为 0，level/growth_score 均为 null
+        let empty_primary = json!({
+            "vip_type": 0, "user_type": 0, "is_vip": 0, "svip_level": 0, "svip_score": 0,
+            "busi_vip": [{"product_type": "svip", "busi_type": "concept", "is_vip": 1}]
+        });
+        let ctx = ctx_for(Platform::Standard);
+        let res = vip_detail_core(&ctx, |kind| match kind {
+            VipUpstream::StandardVipV3 => ok_module(json!({ "status": 1, "data": empty_primary })),
+            VipUpstream::StandardVipV2 => panic!("V3 已返回可用 data 对象，不应回退 V2"),
+            VipUpstream::UserDetail => ok_module(json!({
+                "status": 1, "data": { "vip_type": 0, "user_type": 0, "svip_level": 0, "svip_score": 0 }
+            })),
+            VipUpstream::UserInfo => ok_module(json!({
+                "status": 1, "data": { "svip_level": 0, "svip_score": 0 }
+            })),
+            VipUpstream::UnionVip => panic!("standard 主链路不得请求概念版 get_union_vip"),
+        })
+        .unwrap();
+        let body = res.body.to_json();
+        let s = &body["data"]["membership_summary"];
+        assert_eq!(s["identity"], "standard");
+        assert_eq!(s["is_member"], false, "standard 不能用 busi_vip 概念会员判定主站会员");
+        assert_eq!(s["member_type"], "none");
+        assert!(s["level"].is_null(), "level=0 必须输出 null，不得出现 SVIP 0");
+        assert!(s["level_source"].is_null());
+        assert!(s["growth_score"].is_null());
+        assert!(!s.to_string().contains("SVIP") && !s.to_string().contains("VIP "));
+
+        // 即使已判定为 suvip（user_type&16），svip_level=0 时 level 仍为 null
+        let svip_no_level = json!({ "vip_type": 6, "user_type": 16, "svip_level": 0, "svip_score": 0 });
+        let s2 = build_membership_summary(Platform::Standard, &svip_no_level, &[]);
+        assert_eq!(s2["member_type"], "suvip");
+        assert_eq!(s2["is_member"], true);
+        assert!(s2["level"].is_null());
+        assert!(s2["level_source"].is_null());
+        assert!(s2["growth_score"].is_null());
+    }
+
+    #[test]
+    fn lite_keeps_legacy_request_and_concept_summary() {
+        let fixture: Value = serde_json::from_str(LITE_FIXTURE).unwrap();
+        let fixture_in = fixture.clone();
+        let kinds = Rc::new(RefCell::new(Vec::new()));
+        let kinds_in = Rc::clone(&kinds);
+        let ctx = ctx_for(Platform::Lite);
+        let res = vip_detail_core(&ctx, move |kind| {
+            kinds_in.borrow_mut().push(kind);
+            ok_module(fixture_in.clone())
+        })
+        .unwrap();
+        assert_eq!(kinds.borrow().as_slice(), &[VipUpstream::UnionVip], "lite 不走后备");
+        // lite busi_type 即使外部传了别的值也固定 concept
+        let params = union_vip_params(&json!({ "busi_type": "other" }), Platform::Lite);
+        assert_eq!(params["busi_type"], "concept");
+        let std_params = union_vip_params(&json!({ "busi_type": "main" }), Platform::Standard);
+        assert_eq!(std_params["busi_type"], "main");
+
+        let body = res.body.to_json();
+        let s = &body["data"]["membership_summary"];
+        assert_eq!(s["identity"], "lite");
+        assert_eq!(s["is_member"], true, "概念版签到 svip 属于会员");
+        assert_eq!(s["member_type"], "vip", "概念版 VIP 不等于 suvip");
+        assert!(s["level"].is_null(), "svip_level=0 时 level 为 null");
+        assert_eq!(data_without_summary(body), fixture["data"].clone());
+
+        // 概念版成长等级非 0 时按 lite 口径输出 level，且 member_type 仍是 vip 而非 suvip
+        let lite_growth = json!({
+            "vip_type": 0, "user_type": 0, "svip_level": 5, "svip_score": 800,
+            "busi_vip": [{"product_type": "svip", "busi_type": "concept", "is_vip": 1}]
+        });
+        let s2 = build_membership_summary(Platform::Lite, &lite_growth, &[]);
+        assert_eq!(s2["member_type"], "vip");
+        assert_eq!(s2["level"], 5);
+        assert_eq!(s2["growth_score"], 800);
+        assert_eq!(s2["level_source"], "svip_level");
+    }
+
+    #[test]
+    fn standard_fallback_fills_summary_without_rewriting_raw() {
+        let ctx = ctx_for(Platform::Standard);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls_in = Rc::clone(&calls);
+        let res = vip_detail_core(&ctx, move |kind| {
+            calls_in.borrow_mut().push(kind);
+            match kind {
+                VipUpstream::StandardVipV3 => ok_module(json!({
+                    "status": 1,
+                    "data": {
+                        "vip_type": 0, "user_type": 0, "svip_level": 0, "svip_score": 0,
+                        "su_vip_begin_time": "", "su_vip_end_time": "",
+                        "busi_vip": [{"product_type": "svip", "busi_type": "concept", "is_vip": 1}]
+                    }
+                })),
+                VipUpstream::StandardVipV2 => panic!("V3 已返回可用 data 对象，不应回退 V2"),
+                VipUpstream::UserDetail => ok_module(json!({
+                    "status": 1,
+                    "data": { "vip_type": 6, "user_type": 16, "svip_level": 3, "svip_score": 4321 }
+                })),
+                VipUpstream::UserInfo => panic!("UserDetail 已补齐 svip_level，不应再请求 UserInfo"),
+                VipUpstream::UnionVip => panic!("standard 主链路不得请求概念版 get_union_vip"),
+            }
+        })
+        .unwrap();
+
+        assert_eq!(
+            calls.borrow().as_slice(),
+            &[VipUpstream::StandardVipV3, VipUpstream::UserDetail]
+        );
+        let body = res.body.to_json();
+        let s = &body["data"]["membership_summary"];
+        assert_eq!(s["member_type"], "suvip");
+        assert_eq!(s["level"], 3);
+        assert_eq!(s["growth_score"], 4321);
+        assert_eq!(s["level_source"], "user_detail.svip_level");
+        // 原始字段不被后备数据改写
+        assert_eq!(body["data"]["vip_type"], 0);
+        assert_eq!(body["data"]["svip_level"], 0);
+        assert_eq!(body["data"]["svip_score"], 0);
+        assert!(body["data"].get("vip_level").is_none());
+    }
+
+    #[test]
+    fn standard_fallback_chain_reaches_user_info_and_survives_fallback_failure() {
+        let ctx = ctx_for(Platform::Standard);
+        let res = vip_detail_core(&ctx, |kind| match kind {
+            VipUpstream::StandardVipV3 => ok_module(json!({
+                "status": 1, "data": { "vip_type": 6, "user_type": 16, "svip_level": 0 }
+            })),
+            VipUpstream::StandardVipV2 => panic!("V3 已返回可用 data 对象，不应回退 V2"),
+            VipUpstream::UserDetail => ok_module(json!({
+                "status": 0, "error_code": 20017, "data": {}
+            })),
+            VipUpstream::UserInfo => ok_module(json!({
+                "status": 1, "data": { "svip_level": "3", "svip_score": "120" }
+            })),
+            VipUpstream::UnionVip => panic!("standard 主链路不得请求概念版 get_union_vip"),
+        })
+        .unwrap();
+        let body = res.body.to_json();
+        let s = &body["data"]["membership_summary"];
+        assert_eq!(s["level"], 3, "兼容字符串数字");
+        assert_eq!(s["level_source"], "user_info.svip_level");
+        assert_eq!(s["growth_score"], 120);
+
+        // 后备全部失败时仍返回主查询结果与 summary，不报整体错误
+        let failed = vip_detail_core(&ctx, |kind| match kind {
+            VipUpstream::StandardVipV3 => ok_module(json!({
+                "status": 1, "data": { "vip_type": 6, "user_type": 16, "svip_level": 0 }
+            })),
+            VipUpstream::UserDetail | VipUpstream::UserInfo => {
+                Err(ModuleResponse {
+                    status: 502,
+                    body: BodyValue::Json(json!({"status": 0})),
+                    cookie: Vec::new(),
+                    headers: HashMap::new(),
+                })
+            }
+            VipUpstream::StandardVipV2 | VipUpstream::UnionVip => {
+                panic!("V3 已可用或身份为 standard，不应请求该分支")
+            }
+        });
+        assert!(failed.is_ok());
+        let body = failed.unwrap().body.to_json();
+        assert_eq!(body["data"]["membership_summary"]["member_type"], "suvip");
+        assert!(body["data"]["membership_summary"]["level"].is_null());
+    }
+
+    #[test]
+    fn identity_switch_isolation_for_same_userid() {
+        let q = sample_q();
+        assert_eq!(q["cookie"]["userid"], "10000001");
+
+        let run = |identity: Platform| {
+            let ctx = ctx_for(identity);
+            let expected_identity = identity;
+            let res = vip_detail_core(&ctx, move |kind| {
+                assert_eq!(
+                    kind,
+                    match expected_identity {
+                        Platform::Standard => VipUpstream::StandardVipV3,
+                        Platform::Lite => VipUpstream::UnionVip,
+                    }
+                );
+                match expected_identity {
+                    Platform::Standard => ok_module(json!({
+                        "status": 1,
+                        "data": { "vip_type": 6, "user_type": 16, "svip_level": 3, "svip_score": 3000 }
+                    })),
+                    Platform::Lite => ok_module(json!({
+                        "status": 1,
+                        "data": {
+                            "vip_type": 0, "user_type": 0, "svip_level": 7, "svip_score": 70,
+                            "busi_vip": [{"product_type": "svip", "busi_type": "concept", "is_vip": 1}]
+                        }
+                    })),
+                }
+            })
+            .unwrap();
+            res.body.to_json()["data"]["membership_summary"].clone()
+        };
+
+        let std1 = run(Platform::Standard);
+        let lite = run(Platform::Lite);
+        let std2 = run(Platform::Standard);
+
+        assert_eq!(std1["identity"], "standard");
+        assert_eq!(std1["member_type"], "suvip");
+        assert_eq!(std1["level"], 3);
+        assert_eq!(std1["growth_score"], 3000);
+
+        assert_eq!(lite["identity"], "lite");
+        assert_eq!(lite["member_type"], "vip");
+        assert_eq!(lite["level"], 7);
+        assert_eq!(lite["growth_score"], 70);
+
+        assert_eq!(std1, std2, "切回 standard 后结果不串 lite 缓存/状态");
+        assert_ne!(std1["level"], lite["level"]);
+    }
+
+    #[test]
+    fn union_vip_request_uses_identity_appid_clientver_over_http() {
+        let q = sample_q();
+        for identity in [Platform::Lite, Platform::Standard] {
+            let server = tiny_http::Server::http(("127.0.0.1", 0)).unwrap();
+            let address = server.server_addr().to_ip().unwrap();
+            let handle = std::thread::spawn(move || {
+                let req = server.recv().expect("local fixture receives request");
+                let url = req.url().to_string();
+                req.respond(tiny_http::Response::from_data(
+                    br#"{"status":1,"data":{"vip_type":0,"svip_level":0}}"#.to_vec(),
+                ))
+                .expect("respond");
+                url
+            });
+            let ctx = ctx_for(identity);
+            let mut opts = union_vip_options(&q, &ctx);
+            opts.base_url = Some(format!("http://{address}"));
+            let res = ctx.send(&opts).expect("local fixture success");
+            assert_eq!(res.status, 200);
+            let url = handle.join().unwrap();
+            let query = url.split_once('?').map(|(_, s)| s).unwrap_or("");
+            let pairs: std::collections::HashMap<String, String> = query
+                .split('&')
+                .filter_map(|kv| kv.split_once('='))
+                .map(|(k, v)| {
+                    (k.to_string(), crate::util::percent_decode_preserve_plus(v))
+                })
+                .collect();
+            assert_eq!(pairs.get("appid").map(String::as_str), Some(identity.appid()));
+            assert_eq!(
+                pairs.get("clientver").map(String::as_str),
+                Some(identity.clientver())
+            );
+            assert_eq!(pairs.get("busi_type").map(String::as_str), Some("concept"));
+            assert!(pairs.contains_key("signature"));
+        }
+    }
+
+    fn query_pairs(url: &str) -> std::collections::HashMap<String, String> {
+        let query = url.split_once('?').map(|(_, s)| s).unwrap_or("");
+        query
+            .split('&')
+            .filter(|s| !s.is_empty())
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| {
+                (
+                    crate::util::percent_decode_preserve_plus(k),
+                    crate::util::percent_decode_preserve_plus(v),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn standard_v3_fixture_matches_official_svip3_semantics() {
+        let fixture: Value = serde_json::from_str(V3_STANDARD_FIXTURE).unwrap();
+        let fixture_in = fixture.clone();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls_in = Rc::clone(&calls);
+        let ctx = ctx_for(Platform::Standard);
+        let res = vip_detail_core(&ctx, move |kind| {
+            calls_in.borrow_mut().push(kind);
+            ok_module(fixture_in.clone())
+        })
+        .unwrap();
+        assert_eq!(calls.borrow().as_slice(), &[VipUpstream::StandardVipV3]);
+        let body = res.body.to_json();
+        let s = &body["data"]["membership_summary"];
+        assert_eq!(s["identity"], "standard");
+        assert_eq!(s["is_member"], true);
+        assert_eq!(s["member_type"], "suvip");
+        assert_eq!(s["level"], 3);
+        assert_eq!(s["growth_score"], 3456);
+        assert_eq!(s["level_source"], "svip_level");
+        assert_eq!(data_without_summary(body.clone()), fixture["data"].clone());
+        assert_eq!(body["data"]["user_type"], 24);
+        assert_eq!(body["data"]["vip_type"], 6);
+        assert!(body["data"].get("vip_level").is_none());
+        assert!(body["data"].get("busi_vip").is_none());
+    }
+
+    #[test]
+    fn standard_v3_failure_falls_back_to_v2_as_primary_and_keeps_v3_when_v2_fails() {
+        let ctx = ctx_for(Platform::Standard);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls_in = Rc::clone(&calls);
+        // Case A：V3 业务失败（status=0）→ V2 成功，主响应整体切换为 V2
+        let res = vip_detail_core(&ctx, move |kind| {
+            calls_in.borrow_mut().push(kind);
+            match kind {
+                VipUpstream::StandardVipV3 => ok_module(json!({
+                    "status": 0, "error_code": 20010, "data": {}
+                })),
+                VipUpstream::StandardVipV2 => ok_module(json!({
+                    "status": 1,
+                    "data": {
+                        "origin": "v2", "vip_type": 6, "user_type": 24,
+                        "svip_level": 3, "svip_score": 3456
+                    }
+                })),
+                _ => panic!("V2 已含有效 svip_level/svip_score，不应再请求其他后备"),
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            calls.borrow().as_slice(),
+            &[VipUpstream::StandardVipV3, VipUpstream::StandardVipV2]
+        );
+        let body = res.body.to_json();
+        assert_eq!(body["data"]["origin"], "v2");
+        assert_eq!(body["data"]["membership_summary"]["member_type"], "suvip");
+        assert_eq!(body["data"]["membership_summary"]["level"], 3);
+        assert_eq!(body["data"]["membership_summary"]["level_source"], "svip_level");
+
+        // Case B：V3 网络错误 + V2 也业务失败 → 保留 V3 原始响应（若有 data 对象则附 summary），不整体报错
+        let ctx2 = ctx_for(Platform::Standard);
+        let failed = vip_detail_core(&ctx2, |kind| match kind {
+            VipUpstream::StandardVipV3 => Err(ModuleResponse {
+                status: 502,
+                body: BodyValue::Json(json!({"status": 0, "errmsg": "bad gateway"})),
+                cookie: Vec::new(),
+                headers: HashMap::new(),
+            }),
+            VipUpstream::StandardVipV2 => ok_module(json!({
+                "status": 0, "error_code": 500, "data": {}
+            })),
+            _ => panic!("V3 Err 直接由 fetch(primary_kind)? 返回，不会触发后续请求"),
+        });
+        assert_eq!(failed.unwrap_err().status, 502);
+
+        // Case C：V3 返回非成功但带 data 对象 + V2 也失败 → 用 V3 的 data 保留原始字段并给 summary
+        let both_bad = vip_detail_core(&ctx_for(Platform::Standard), |kind| match kind {
+            VipUpstream::StandardVipV3 => ok_module(json!({
+                "status": 0, "errcode": 12345,
+                "data": { "origin": "v3", "vip_type": 0, "svip_level": 0 }
+            })),
+            VipUpstream::StandardVipV2 => ok_module(json!({
+                "status": 0, "errcode": 54321, "data": {}
+            })),
+            _ => panic!("V3 业务 status=0 时不进入 UserDetail/UserInfo 后备"),
+        })
+        .unwrap();
+        let b = both_bad.body.to_json();
+        assert_eq!(b["errcode"], 12345);
+        assert_eq!(b["data"]["origin"], "v3");
+        assert_eq!(b["data"]["membership_summary"]["identity"], "standard");
+    }
+
+    #[test]
+    fn vip_type_5_excluded_and_regular_vip_and_user_type_bits() {
+        // 官方 gn5/o.f 与 vh3/a 明确排除 vip_type=5
+        let vt5 = json!({
+            "vip_type": 5, "user_type": 0, "m_type": 0, "is_vip": 0,
+            "svip_level": 3, "svip_score": 100
+        });
+        let s = build_membership_summary(Platform::Standard, &vt5, &[]);
+        assert_eq!(s["member_type"], "none");
+        assert_eq!(s["is_member"], false);
+        assert!(s["level"].is_null(), "非会员即使有残留 svip_level 也不输出等级");
+
+        for vt in 1..=4 {
+            let d = json!({ "vip_type": vt, "user_type": 0, "svip_level": 0 });
+            let s = build_membership_summary(Platform::Standard, &d, &[]);
+            assert_eq!(s["member_type"], "vip", "vip_type={vt} 属普通 VIP");
+            assert_eq!(s["is_member"], true);
+            assert!(s["level"].is_null());
+        }
+
+        // user_type & 8 → sVIP（普通会员标记），user_type & 16 → superSVIP（优先于 &8）
+        let ut8 = json!({ "vip_type": 0, "user_type": 8, "svip_level": 0 });
+        assert_eq!(build_membership_summary(Platform::Standard, &ut8, &[])["member_type"], "vip");
+        let ut24 = json!({ "vip_type": 6, "user_type": 24, "svip_level": 3, "svip_score": 50 });
+        assert_eq!(build_membership_summary(Platform::Standard, &ut24, &[])["member_type"], "suvip");
+    }
+
+    #[test]
+    fn vipinfo_nested_fields_are_read_and_reported_in_level_source() {
+        let ctx = ctx_for(Platform::Standard);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls_in = Rc::clone(&calls);
+        // 顶层无有效字段、嵌套在 data.vipinfo（对应 gr3/m0.g0 / LoginHistoryUserManager 读取层级）
+        let res = vip_detail_core(&ctx, move |kind| {
+            calls_in.borrow_mut().push(kind);
+            match kind {
+                VipUpstream::StandardVipV3 => ok_module(json!({
+                    "status": 1,
+                    "data": {
+                        "vip_type": 0, "svip_level": 0,
+                        "vipinfo": { "vip_type": 6, "user_type": 16, "svip_level": 3, "svip_score": 777 }
+                    }
+                })),
+                _ => panic!("vipinfo 中已含正值 svip_level/svip_score，不应触发后备"),
+            }
+        })
+        .unwrap();
+        assert_eq!(calls.borrow().as_slice(), &[VipUpstream::StandardVipV3]);
+        let body = res.body.to_json();
+        let s = &body["data"]["membership_summary"];
+        assert_eq!(s["member_type"], "suvip");
+        assert_eq!(s["level"], 3);
+        assert_eq!(s["growth_score"], 777);
+        assert_eq!(s["level_source"], "vipinfo.svip_level");
+        assert_eq!(body["data"]["vip_type"], 0, "原始字段不被嵌套值改写");
+        assert_eq!(body["data"]["svip_level"], 0);
+
+        // 后备 UserInfo 返回嵌套 vipinfo 时 level_source 带 user_info.vipinfo. 前缀
+        let s2_res = vip_detail_core(&ctx_for(Platform::Standard), |kind| match kind {
+            VipUpstream::StandardVipV3 => ok_module(json!({
+                "status": 1, "data": { "vip_type": 6, "user_type": 16, "svip_level": 0, "svip_score": 0 }
+            })),
+            VipUpstream::UserDetail => ok_module(json!({
+                "status": 1, "data": { "vipinfo": { "svip_level": 0, "svip_score": 0 } }
+            })),
+            VipUpstream::UserInfo => ok_module(json!({
+                "status": 1,
+                "data": { "vipinfo": { "vip_type": 6, "user_type": 16, "svip_level": 4, "svip_score": 888 } }
+            })),
+            _ => panic!("V3 data 可用，不应回退 StandardVipV2/UnionVip"),
+        })
+        .unwrap();
+        let s2_body = s2_res.body.to_json();
+        let s2 = &s2_body["data"]["membership_summary"];
+        assert_eq!(s2["level"], 4);
+        assert_eq!(s2["growth_score"], 888);
+        assert_eq!(s2["level_source"], "user_info.vipinfo.svip_level");
+    }
+
+    #[test]
+    fn user_info_standard_v2_options_matches_official_protocol_shape() {
+        let q = sample_q();
+        let ctx = ctx_for(Platform::Standard);
+        let opts = user_info_standard_v2_options(&q, &ctx);
+        assert_eq!(opts.method, "POST");
+        assert_eq!(opts.base_url.as_deref(), Some("https://relationuser.kugou.com"));
+        assert_eq!(opts.url, "/v2/get_my_userinfo");
+        assert_eq!(opts.identity, Some(Platform::Standard));
+
+        let params = &opts.params;
+        assert_eq!(params["plat"], 1);
+        let ct = params["clienttime"].as_i64().expect("clienttime i64");
+        let now = now_secs();
+        assert!((now - 30..=now + 30).contains(&ct), "clienttime 必须是秒级时间戳");
+        assert!(params.get("token").is_none(), "官方 V2 query 不放 token 字段本身（clienttoken 仅 VIP 查询用）");
+
+        let body_json = match &opts.data {
+            BodyData::Json(v) => v.clone(),
+            other => panic!("期望 BodyData::Json，实际 {other:?}"),
+        };
+        let obj = body_json.as_object().unwrap();
+        assert_eq!(obj.len(), 3, "官方 V2 body 根字段只有 userid/p/source");
+        assert_eq!(body_json["userid"], 10000001);
+        assert_eq!(body_json["source"], 0);
+        assert!(body_json.get("key").is_none(), "V2 不带 v1 的 signParamsKey 字段");
+
+        let p = body_json["p"].as_str().unwrap();
+        assert!(p.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+        // 确定性 raw RSA：同一秒级 clienttime + token 的 RSA 密文必须与 query clienttime 对应
+        let expected_p = rsa_pk_upper(
+            &json!({ "clienttime": ct, "token": "SECRET_TOKEN_VALUE" }),
+            Platform::Standard,
+        );
+        assert_eq!(p, expected_p, "p 内 clienttime 必须与 query clienttime 使用同一秒值");
+    }
+
+    #[test]
+    fn standard_vip_v3_and_v2_send_official_query_over_http() {
+        let q = sample_q();
+        for (is_v3, expected_path) in [
+            (true, "/vipos/v1/vip_info/detail/query"),
+            (false, "/vip/user/vipinfoV2"),
+        ] {
+            let server = tiny_http::Server::http(("127.0.0.1", 0)).unwrap();
+            let address = server.server_addr().to_ip().unwrap();
+            let handle = std::thread::spawn(move || {
+                let req = server.recv().expect("local fixture receives request");
+                let url = req.url().to_string();
+                let kg_tid = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("KG-TID"))
+                    .map(|h| h.value.as_str().to_string());
+                req.respond(tiny_http::Response::from_data(
+                    br#"{"status":1,"data":{"vip_type":6,"user_type":24,"svip_level":3,"svip_score":3456}}"#.to_vec(),
+                ))
+                .expect("respond");
+                (url, kg_tid)
+            });
+            let ctx = ctx_for(Platform::Standard);
+            let mut opts = if is_v3 {
+                standard_vip_v3_options(&q, &ctx)
+            } else {
+                standard_vip_v2_options(&q, &ctx)
+            };
+            opts.base_url = Some(format!("http://{address}"));
+            let res = ctx.send(&opts).expect("local fixture success");
+            assert_eq!(res.status, 200);
+            let (url, kg_tid) = handle.join().unwrap();
+            assert_eq!(url.split('?').next().unwrap(), expected_path);
+            assert_eq!(kg_tid.as_deref(), Some("524"), "官方 V3/V2 请求头 KG-TID=524");
+
+            let pairs = query_pairs(&url);
+            assert_eq!(pairs.get("appid").map(String::as_str), Some("1005"));
+            assert_eq!(pairs.get("clientappid").map(String::as_str), Some("1005"));
+            assert_eq!(pairs.get("clientver").map(String::as_str), Some("20489"));
+            assert_eq!(pairs.get("infotype").map(String::as_str), Some("1"));
+            assert_eq!(pairs.get("level_flag").map(String::as_str), Some("1"));
+            assert_eq!(pairs.get("tone_flag").map(String::as_str), Some("1"));
+            assert_eq!(pairs.get("tone_packet").map(String::as_str), Some("1"));
+            assert_eq!(pairs.get("nameplate_flag").map(String::as_str), Some("1"));
+            assert_eq!(pairs.get("fancy_flag").map(String::as_str), Some("1"));
+            assert_eq!(pairs.get("kugouid").map(String::as_str), Some("10000001"));
+            assert_eq!(
+                pairs.get("clienttoken").map(String::as_str),
+                Some("SECRET_TOKEN_VALUE")
+            );
+            assert!(!pairs.contains_key("busi_type"), "标准版 VIP 主查询不带 busi_type=concept");
+            assert!(pairs.get("signature").map(|s| s.len() == 32).unwrap_or(false));
+        }
+    }
+
+    #[test]
+    fn standard_user_info_posts_v2_with_valid_body_signature_over_http() {
+        let server = tiny_http::Server::http(("127.0.0.1", 0)).unwrap();
+        let address = server.server_addr().to_ip().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut req = server.recv().expect("local fixture receives request");
+            let url = req.url().to_string();
+            let mut body = String::new();
+            req.as_reader().read_to_string(&mut body).expect("read body");
+            req.respond(tiny_http::Response::from_data(
+                br#"{"status":1,"data":{"vip_type":6,"user_type":16,"svip_level":3,"svip_score":999}}"#.to_vec(),
+            ))
+            .expect("respond");
+            (url, body)
+        });
+        let ctx = ctx_for(Platform::Standard);
+        let q = sample_q();
+        let mut opts = user_info_standard_v2_options(&q, &ctx);
+        opts.base_url = Some(format!("http://{address}"));
+        let res = ctx.send(&opts).expect("local fixture success");
+        assert_eq!(res.status, 200);
+        let (url, raw_body) = handle.join().unwrap();
+        assert_eq!(url.split('?').next().unwrap(), "/v2/get_my_userinfo");
+
+        let pairs = query_pairs(&url);
+        assert_eq!(pairs.get("plat").map(String::as_str), Some("1"));
+        assert_eq!(pairs.get("appid").map(String::as_str), Some("1005"));
+        assert_eq!(pairs.get("clientver").map(String::as_str), Some("20489"));
+
+        // 独立重算签名：MD5(salt + sorted(k=v no '&'，去掉 signature) + raw_body + salt)
+        let mut kv: Vec<(&str, &str)> = pairs
+            .iter()
+            .filter(|(k, _)| k.as_str() != "signature")
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        kv.sort_by(|a, b| a.0.cmp(b.0));
+        let mut concat = String::new();
+        for (k, v) in kv {
+            concat.push_str(k);
+            concat.push('=');
+            concat.push_str(v);
+        }
+        concat.push_str(&raw_body);
+        let salt = ctx.identity.android_salt();
+        let expect_sig = crate::crypto::md5_hex_str(&format!("{salt}{concat}{salt}"));
+        assert_eq!(pairs.get("signature").map(String::as_str), Some(expect_sig.as_str()),
+            "POST body 必须与实际发送字节一致地参与 MD5 签名");
+
+        let sent_body: Value = serde_json::from_str(&raw_body).unwrap();
+        assert_eq!(sent_body.as_object().unwrap().len(), 3);
+        let ct: i64 = pairs["clienttime"].parse().unwrap();
+        assert_eq!(
+            sent_body["p"].as_str().unwrap(),
+            rsa_pk_upper(&json!({ "clienttime": ct, "token": "SECRET_TOKEN_VALUE" }), Platform::Standard)
+        );
+    }
+
+    #[test]
+    fn standard_quality_rights_asset_masks_do_not_change_summary_contract() {
+        let ctx = ctx_for(Platform::Standard);
+        // user_type=0 但 vip_type=6，资产位 user_right_type=5（母带 bit0 + 全景声 bit2）
+        let primary = json!({
+            "status": 1,
+            "data": {
+                "vip_type": 6, "user_type": 0, "svip_level": 3, "svip_score": 2000,
+                "vip_assets_expand_info": {"user_right_type": 5}
+            }
+        });
+        let res = vip_detail_core(&ctx, move |_| ok_module(primary.clone())).unwrap();
+        let body = res.body.to_json();
+        assert_eq!(body["data"]["membership_summary"].as_object().unwrap().len(), 6);
+        let qr = &body["data"]["quality_rights"];
+        assert_eq!(qr["flags"]["svip_user_type_bit16"], false);
+        assert_eq!(qr["flags"]["vip_type_eq_6"], true);
+        assert_eq!(qr["vip_assets_user_right_type"], 5);
+        assert_eq!(qr["tiers"]["viper_tape"]["account_eligible_hint"], true);
+        assert_eq!(qr["tiers"]["viper_atmos"]["account_eligible_hint"], true);
+        assert_eq!(qr["tiers"]["viper_atmos3"]["account_eligible_hint"], true);
+        assert_eq!(qr["tiers"]["viper_clear"]["account_eligible_hint"], false);
+        assert_eq!(qr["tiers"]["viper_hifi"]["account_eligible_hint"], false);
+    }
+
+    #[test]
+    fn standard_quality_rights_reads_string_assets_and_fallback_sources() {
+        let ctx = ctx_for(Platform::Standard);
+        // 主响应缺 svip_score 触发后备，后备 data.vip_assets_expand_info 为 JSON 字符串且含超清 bit1
+        let primary = json!({
+            "status": 1,
+            "data": {"vip_type": 6, "user_type": 0, "svip_level": 3, "svip_score": 0}
+        });
+        let fallback_detail = json!({
+            "status": 1,
+            "data": {"user_right_type_unused": 1, "vip_assets_expand_info": "{\"user_right_type\": 2}"}
+        });
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls_in = Rc::clone(&calls);
+        let res = vip_detail_core(&ctx, move |kind| {
+            calls_in.borrow_mut().push(kind);
+            match kind {
+                VipUpstream::StandardVipV3 => ok_module(primary.clone()),
+                VipUpstream::UserDetail => ok_module(fallback_detail.clone()),
+                _ => ok_module(json!({"status": 1, "data": {}})),
+            }
+        })
+        .unwrap();
+        let body = res.body.to_json();
+        assert_eq!(body["data"]["quality_rights"]["tiers"]["viper_clear"]["account_eligible_hint"], true);
+        assert_eq!(body["data"]["quality_rights"]["tiers"]["viper_tape"]["account_eligible_hint"], false);
+        // 不泄露或改写 membership_summary 6 字段
+        assert_eq!(body["data"]["membership_summary"].as_object().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn lite_vip_detail_does_not_inject_standard_quality_rights() {
+        let ctx = ctx_for(Platform::Lite);
+        let res = vip_detail_core(&ctx, move |_| {
+            ok_module(json!({
+                "status": 1,
+                "data": {"vip_type": 2, "m_type": 2, "user_type": 0}
+            }))
+        })
+        .unwrap();
+        let body = res.body.to_json();
+        assert!(body["data"].get("quality_rights").is_none());
+        assert_eq!(body["data"]["membership_summary"].as_object().unwrap().len(), 6);
+    }
 }

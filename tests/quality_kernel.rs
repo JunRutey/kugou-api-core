@@ -1,8 +1,9 @@
 //! 音质内核与权益能力规范化的无网络回归测试。
 
 use kugou_api_core::modules::quality::{
-    apply_quality, enrich_privilege_capabilities, fallback_chain, infer_single, is_http_url,
-    normalize_code, quality_from_bitrate,
+    apply_quality, enrich_privilege_capabilities, extract_quality_hash, fallback_chain, infer_single,
+    is_http_url, normalize_code, official_fallback_chain, official_quality_candidates,
+    quality_from_bitrate, quality_type_id, QUALITIES,
 };
 use serde_json::{json, Value};
 
@@ -291,4 +292,70 @@ fn quality_vip_as_json_string_is_supported() {
     let mut resp = json!({"status": 1, "quality_vip": quality_vip.to_string()});
     enrich_privilege_capabilities(&mut resp);
     assert_eq!(resp["quality_capabilities"]["songs"][0]["best_downloadable"], "flac");
+}
+
+#[test]
+fn viper_hifi_and_atmos3_are_first_class_capability_codes() {
+    // QUALITIES 保持 /v6/priv_url 的 9 档下标契约不变
+    assert_eq!(QUALITIES.len(), 9);
+    assert_eq!(quality_type_id("viper_hifi"), Some(53));
+    assert_eq!(quality_type_id("viper_atmos3"), Some(99));
+
+    let mut resp = json!({
+        "status": 1,
+        "quality_vip": [{
+            "hash": "abc",
+            "qualities": [
+                {"quality": "viper_hifi", "exists": 1, "obtainable": 1, "require_vip_type": "svip"},
+                {"quality": "viper_atmos3", "exists": 1, "obtainable": 0, "need_vip": 1},
+                {"quality": "viper_clear2", "exists": 1, "obtainable": 1}
+            ]
+        }]
+    });
+    enrich_privilege_capabilities(&mut resp);
+    let cap = &resp["quality_capabilities"];
+    assert_eq!(cap["songs"][0]["unrecognized_qualities"], json!([]));
+    // 候选歌曲按上游 hash 原样报告，obtainable 未验证档位不开放下载
+    assert_eq!(cap["songs"][0]["best_downloadable"], Value::Null);
+
+    let hifi = capability(&resp, "viper_hifi");
+    assert_eq!(hifi["exists"], true);
+    assert_eq!(hifi["obtainable"], true);
+    assert_eq!(hifi["type_id"], 53);
+    assert_eq!(hifi["default_listen_gate"], "svip_user_type_bit16");
+    assert_eq!(hifi["requires_client_dsp"], true);
+    assert_eq!(hifi["downloadable"], false);
+    assert_eq!(hifi["selectable"], false);
+
+    let atmos3 = capability(&resp, "viper_atmos3");
+    assert_eq!(atmos3["type_id"], 99);
+    assert_eq!(atmos3["obtainable"], false);
+    assert_eq!(atmos3["reason"], "unsupported_tier");
+    assert_eq!(atmos3["selectable"], false);
+
+    let clear = capability(&resp, "viper_clear");
+    assert_eq!(clear["exists"], true, "viper_clear2 归一识别到超清家族");
+    assert_eq!(clear["type_id"], 33);
+}
+
+#[test]
+fn official_fallback_and_hash_extraction_support_dual_key_conventions() {
+    let song = json!({
+        "hash": "BASE_128_HASH",
+        "hash_viper_tape": "TAPE_SNAKE",
+        "hashViperClear": "CLEAR_CAMEL",
+        "hashViperHiFi": "HIFI_CAMEL"
+    });
+    // 绝不把基础 128 hash 当作特殊档哈希
+    assert_eq!(extract_quality_hash(&song, "viper_hifi").as_deref(), Some("HIFI_CAMEL"));
+    assert_eq!(extract_quality_hash(&song, "viper_atmos"), None);
+
+    let cands = official_quality_candidates(&song, "viper_tape");
+    let codes: Vec<&str> = cands.iter().map(|(c, _)| *c).collect();
+    assert_eq!(codes, vec!["viper_tape", "viper_clear", "viper_hifi"]);
+    assert_eq!(cands[0].1, "TAPE_SNAKE");
+    assert_eq!(cands[1].1, "CLEAR_CAMEL");
+
+    let chain = official_fallback_chain("viper_atmos3");
+    assert_eq!(&chain[..3], ["viper_atmos3", "viper_atmos", "super"]);
 }

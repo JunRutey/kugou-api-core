@@ -2362,3 +2362,112 @@ fn concept_live_smoke() {
 
     kugou_api_core::server::stop();
 }
+
+/// `/user/vip/detail` 与 `/user/info` 双身份实网脱敏探针（默认 `#[ignore]`，不打印 token/vip_token）。
+///
+/// 用于用真实标准版 SVIP3 账号与概念版账号核对 P0-3 原始字段口径
+/// （`vip_type`、`user_type`、`svip_level`、`svip_score`）并回填脱敏 fixture。
+///
+/// 用法（token 只通过环境变量传入，切勿写入命令行参数以外的文件或提交仓库）：
+/// ```text
+/// KG_LIVE=1 KG_TOKEN=<token> KG_USERID=<uid> KG_DFID=<dfid> KG_MID=<mid> \
+/// cargo test --test smoke user_vip_detail_dual_live_probe -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "live network probe; requires KG_LIVE=1 and real credentials"]
+fn user_vip_detail_dual_live_probe() {
+    if std::env::var("KG_LIVE").is_err() {
+        return;
+    }
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
+    let token = env("KG_TOKEN");
+    assert!(!token.is_empty(), "KG_LIVE=1 时必须提供 KG_TOKEN");
+    let userid = env("KG_USERID");
+
+    let _guard = SERVER_LOCK.lock().unwrap();
+    let dir = std::env::temp_dir()
+        .join(format!("kugou_vip_probe_{}", std::process::id()))
+        .to_string_lossy()
+        .into_owned();
+    let port = kugou_api_core::server::start(0, dir).expect("server start");
+
+    fn redact(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(map) => {
+                for (k, val) in map.iter_mut() {
+                    if matches!(k.as_str(), "token" | "vip_token" | "clienttoken") {
+                        *val = serde_json::json!("<redacted>");
+                    } else if k == "userid" {
+                        *val = serde_json::json!("<redacted>");
+                    } else {
+                        redact(val);
+                    }
+                }
+            }
+            serde_json::Value::Array(arr) => arr.iter_mut().for_each(redact),
+            _ => {}
+        }
+    }
+
+    for identity in ["standard", "lite"] {
+        let cookie = format!(
+            "token={token}; userid={userid}; dfid={}; KUGOU_API_MID={}; KUGOU_API_PLATFORM={identity}",
+            env("KG_DFID"),
+            env("KG_MID"),
+        );
+        let raw = tcp_request(
+            port,
+            &format!(
+                "GET /user/vip/detail?identity={identity} HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(!raw.starts_with("HTTP/1.1 404"), "路由未注册: {raw}");
+        if let Some((_, body_str)) = raw.split_once("\r\n\r\n") {
+            if let Ok(mut body) = serde_json::from_str::<serde_json::Value>(body_str) {
+                if let Some(data) = body.get_mut("data").and_then(|d| d.as_object_mut()) {
+                    let summary = data.get("membership_summary").cloned();
+                    let vip_type = data.get("vip_type").cloned();
+                    let user_type = data.get("user_type").cloned();
+                    let svip_level = data.get("svip_level").cloned();
+                    let svip_score = data.get("svip_score").cloned();
+                    let has_vip_level = data.get("vip_level").is_some();
+                    redact(&mut body);
+                    println!(
+                        "=== /user/vip/detail identity={identity} raw_core={{vip_type:{vip_type:?},user_type:{user_type:?},svip_level:{svip_level:?},svip_score:{svip_score:?}}} summary={} ===",
+                        summary.as_ref().map(|s| s.to_string()).unwrap_or_default()
+                    );
+                    println!("{}", serde_json::to_string_pretty(&body).unwrap());
+                    if let Some(s) = summary {
+                        assert_eq!(s["identity"], identity, "summary 身份必须与请求 identity 一致");
+                    }
+                    assert!(!has_vip_level, "不得伪造原始 vip_level 字段");
+                }
+            }
+        }
+
+        // /user/info 含手机号/第三方昵称等敏感资料，只提取等级与积分，不打印完整响应
+        let info_raw = tcp_request(
+            port,
+            &format!(
+                "GET /user/info?identity={identity} HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(!info_raw.starts_with("HTTP/1.1 404"), "/user/info 路由未注册");
+        if let Some((_, body_str)) = info_raw.split_once("\r\n\r\n") {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(body_str) {
+                let data = v.get("data");
+                let vipinfo = data.and_then(|d| d.get("vipinfo"));
+                println!(
+                    "[/user/info] identity={identity} http_or_biz_status={:?} svip_level={:?} svip_score={:?} vipinfo.svip_level={:?} vipinfo.svip_score={:?}",
+                    v.get("status"),
+                    data.and_then(|d| d.get("svip_level")),
+                    data.and_then(|d| d.get("svip_score")),
+                    vipinfo.and_then(|d| d.get("svip_level")),
+                    vipinfo.and_then(|d| d.get("svip_score")),
+                );
+            }
+        }
+    }
+
+    kugou_api_core::server::stop();
+}

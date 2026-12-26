@@ -1,0 +1,29 @@
+{
+  "_fixture_note": "脱敏契约样例（非实网抓取）：端点与字段结构来自 Player 22.0.0 静态逆向（useraccount/protocol/m$b + m$c + gr3/m0.f0），GET https://gateway.kugou.com/vipos/v1/vip_info/detail/query 的 data 顶层直接含 vip_type/user_type/svip_level/svip_score/su_vip_*。vip_type=6/user_type=24/svip_level=3/svip_score=3456 为按标准版 SVIP3 案例设定的虚构值，userid 虚构，不含 token/vip_token。",
+  "status": 1,
+  "errcode": 0,
+  "error_code": 0,
+  "data": {
+    "userid": 10000001,
+    "vip_type": 6,
+    "m_type": 1,
+    "y_type": 0,
+    "user_type": 24,
+    "user_y_type": 0,
+    "svip_level": 3,
+    "svip_score": 3456,
+    "status": 1,
+    "vip_begin_time": "2026-01-01 12:00:00",
+    "vip_end_time": "2027-01-01 12:00:00",
+    "svip_end_time": "2027-01-01 12:00:00",
+    "m_begin_time": "2026-01-01 12:00:00",
+    "m_end_time": "2027-01-01 12:00:00",
+    "su_vip_begin_time": "2026-01-01 12:00:00",
+    "su_vip_end_time": "2027-01-01 12:00:00",
+    "su_vip_clearday": "",
+    "su_vip_y_endtime": "",
+    "servertime": 1767225600,
+    "autoChargeType": 0,
+    "autostatus": 0
+  }
+}

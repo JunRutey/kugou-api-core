@@ -88,7 +88,9 @@ pub fn handle_privilege_lite(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, Mod
         "relate": 1,
         "support_verify": 1,
         "resource": json!(resource),
-        "qualities": ["128", "320", "flac", "high", "viper_atmos", "viper_tape", "viper_clear", "super", "multitrack"],
+        // 在既有 9 档基础上补充 Player V22 已证实的 `viper_hifi`(53) 与 `viper_atmos3`(99)，
+        // 让上游在 quality_vip 中一并返回这两档的资源/可获取性（纯查询声明，不放宽权益）。
+        "qualities": ["128", "320", "flac", "high", "viper_atmos", "viper_tape", "viper_clear", "super", "multitrack", "viper_hifi", "viper_atmos3"],
     });
     let mut res = forward(
         q, ctx, "POST", "/v2/get_res_privilege/lite", None,
