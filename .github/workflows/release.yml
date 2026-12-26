@@ -95,13 +95,20 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          NOTES="docs/release-notes-${TAG}.md"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            if [ -f "$NOTES" ]; then
+              gh release edit "$TAG" --notes-file "$NOTES" --repo "$GITHUB_REPOSITORY"
+            fi
           else
-            gh release create "$TAG" dist/* \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "kugou-api-core $TAG" \
-              --generate-notes
+            args=(dist/* --repo "$GITHUB_REPOSITORY" --title "kugou-api-core $TAG")
+            if [ -f "$NOTES" ]; then
+              args+=(--notes-file "$NOTES")
+            else
+              args+=(--generate-notes)
+            fi
+            gh release create "$TAG" "${args[@]}"
           fi
 
   # 供下游 md3Music 直接打包的预编译宿主动态库（薄 host 桥接层 + 本版本内核）。
