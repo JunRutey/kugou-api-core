@@ -74,4 +74,3 @@
 | 音质诊断非放行 | `quality_rights` 与 `quality_capabilities` 仅如实报告账号侧权益事实，不做权益绕过；`downloadable=false` 的特殊档位只在能力诊断中展示，不开放下载。 |
 | `/v6/priv_url` 未扩档 | `QUALITIES` 保持 9 档下标契约不变，`viper_hifi`/`viper_atmos3` 主走 `/v5/url`；若后续实网证实 `/v6/priv_url` 需要新档位，应另开版本并同步下标兼容层。 |
 | 原生 DSP 不可移植 | VNS 母带处理、DRL、SRNet `.dla` 超分模型、Panoramic 3.0 多流渲染与 USB/DSD 独占输出均在 App 原生 `.so`/硬件驱动中，Rust 服务内核只提供取流参数与权益信息，无法替代。 |
-| 发行状态 | 本说明撰写时沙箱 OAuth 凭据的 git 写操作返回 403，推送与 GitHub Actions 发行尚未完成；恢复授权后推送 `main` 与 `v0.4.0` tag 即可自动触发编译与 Release。 |
